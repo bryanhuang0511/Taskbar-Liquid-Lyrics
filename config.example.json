@@ -20,5 +20,11 @@
   "snap": true,
   "edge_test": false,
   "extend_frame": true,
-  "shortcut_auto_done": false
+  "shortcut_auto_done": false,
+  "display_mode": "lyrics",
+  "caption_engine": "windows",
+  "whisper_model": "small",
+  "auto_launch_translator": true,
+  "livecaptions_translator_path": "",
+  "translation_mode": false
 }

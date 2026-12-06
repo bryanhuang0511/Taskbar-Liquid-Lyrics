@@ -1,7 +1,7 @@
 # build.ps1 - Clean onedir build & isolated Portable ZIP packager (ASCII only on purpose)
 param(
     [switch]$PackageZip,
-    [string]$Version = "1.0.0",
+    [string]$Version = "1.2.0",
     [string]$Python = ""
 )
 $ErrorActionPreference = "Stop"
@@ -58,6 +58,9 @@ Write-Host "CLR runtime check OK: $clrDll"
 # Editable ui & assets next to exe (main.py prefers <exe dir>\ui)
 Copy-Item -Recurse -Force .\ui (Join-Path $dist "ui")
 Copy-Item -Recurse -Force .\assets (Join-Path $dist "assets")
+if (Test-Path .\whisper_worker.py) {
+    Copy-Item -Force .\whisper_worker.py (Join-Path $dist "whisper_worker.py")
+}
 Get-ChildItem -Path (Join-Path $dist "assets") -Recurse -Force -Directory -Filter "__pycache__" | Remove-Item -Recurse -Force -ErrorAction SilentlyContinue
 if ($localCfgBackup -and (Test-Path $localCfgBackup)) {
     Copy-Item -Force $localCfgBackup (Join-Path $dist "config.json")
@@ -87,7 +90,7 @@ if ($PackageZip) {
     Copy-Item -Recurse -Force .\assets (Join-Path $stageApp "assets")
     Get-ChildItem -Path $stageApp -Recurse -Force -Directory -Filter "__pycache__" | Remove-Item -Recurse -Force -ErrorAction SilentlyContinue
     Get-ChildItem -Path $stageApp -Recurse -Force -File -Include "*.pyc","*.pyo" | Remove-Item -Force -ErrorAction SilentlyContinue
-    foreach ($file in @("config.example.json", "LICENSE", "README.md", "CHANGELOG.md")) {
+    foreach ($file in @("config.example.json", "LICENSE", "README.md", "README_zh.md", "CHANGELOG.md", "whisper_worker.py")) {
         if (Test-Path (Join-Path $PSScriptRoot $file)) {
             Copy-Item -Force (Join-Path $PSScriptRoot $file) $stageApp
         }

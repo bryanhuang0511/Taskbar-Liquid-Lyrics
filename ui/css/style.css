@@ -59,7 +59,11 @@ body { padding: 4px; }
   opacity: 0 !important;
   transition: opacity 0.42s ease;
 }
-.taskbar-capsule.is-pure-audio .capsule-art-box { display: none !important; }
+.taskbar-capsule.is-pure-audio .capsule-art-box,
+.taskbar-capsule.is-translation-mode .capsule-art-box { display: none !important; }
+.taskbar-capsule.is-translation-mode .lyric-line-active {
+  transition: opacity 0.12s ease, color 0.25s ease;
+}
 
 /* 邊框統一規則（避免圓角邊緣的鋸齒 / 暗邊）：
    1. 四邊「同寬同色」。逐邊不同寬度 / 顏色的 border 搭配 9999px 圓角，

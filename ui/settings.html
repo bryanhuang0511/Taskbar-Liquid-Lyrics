@@ -203,7 +203,7 @@
         <h1>工作列液態玻璃歌詞器</h1>
         <p>外觀・視窗・啟動 控制中心</p>
       </div>
-      <span class="ver" id="verTag">v1.0.0</span>
+      <span class="ver" id="verTag">v1.2.0</span>
     </div>
 
     <div class="section-title"><span>風格切換</span><span class="sub">即時套用</span></div>
@@ -250,6 +250,47 @@
       <div class="slider-wrap">
         <div class="row"><label class="lbl">波浪律動靈敏度</label><span class="val" id="gainDisplay">2.2 x</span></div>
         <input type="range" class="glass-slider" id="gainSlider" min="1.0" max="4.0" step="0.2" value="2.2">
+      </div>
+    </div>
+
+    <div class="section-title"><span>顯示模式與即時翻譯</span><span class="sub">手動切換・單行智慧斷句</span></div>
+    <div class="panel glass">
+      <div class="row">
+        <label class="lbl">膠囊顯示模式<small>未開字幕維持聽歌原文歌詞；可手動切換語音原文或僅顯示譯文</small></label>
+        <div class="seg" id="displayModeControl">
+          <button type="button" class="seg-btn active" data-mode="lyrics" style="white-space:nowrap;">🎵 歌詞</button>
+          <button type="button" class="seg-btn" data-mode="original" style="white-space:nowrap;">📝 原文字幕</button>
+          <button type="button" class="seg-btn" data-mode="translation" style="white-space:nowrap;">🌐 譯文字幕</button>
+        </div>
+      </div>
+      <div class="row">
+        <label class="lbl">字幕引擎<small>Windows 延遲最低；本機 Whisper 自動偵測多國語言</small></label>
+        <div class="seg" id="captionEngineControl">
+          <button type="button" class="seg-btn active" data-engine="windows" style="white-space:nowrap;">🪟 Windows 即時字幕</button>
+          <button type="button" class="seg-btn" data-engine="whisper" style="white-space:nowrap;">⚡ 本機 Whisper</button>
+        </div>
+      </div>
+      <div class="row" id="whisperModelRow" style="display:none;">
+        <label class="lbl">Whisper 模型<small>small 較快｜medium 韓日文準度高</small></label>
+        <div class="seg" id="whisperModelControl">
+          <button type="button" class="seg-btn active" data-model="small" style="white-space:nowrap;">small（極速）</button>
+          <button type="button" class="seg-btn" data-model="medium" style="white-space:nowrap;">medium（高準度）</button>
+        </div>
+      </div>
+      <div id="windowsTranslatorRow">
+        <div class="row">
+          <label class="lbl" for="autoLaunchTranslatorSw">背景自動啟動並最小化翻譯器<small>未開啟 LiveCaptions Translator 時自動喚起並縮到背景</small></label>
+          <label class="sw-item" style="border:none;padding:0;"><input type="checkbox" id="autoLaunchTranslatorSw" checked><span class="track"></span></label>
+        </div>
+        <div class="row" style="gap:8px; border-top:1px solid rgba(255,255,255,0.09);">
+          <input id="translatorPathInput" class="glass-input" type="text" placeholder="自動搜尋常見資料夾（留空即可，或貼上 .exe 路徑）" style="flex:1;">
+          <button type="button" class="btn" id="translatorPathSaveBtn">套用路徑</button>
+        </div>
+      </div>
+      <div class="row" style="flex-direction:column;align-items:stretch;gap:8px;">
+        <div id="translationStatusBox" class="pos-status-box">
+          ⚪ 未偵測到 LiveCaptions Translator（開啟後即自動同步譯文；維持 44px 單行・自動斷句快切）
+        </div>
       </div>
     </div>
 
@@ -358,10 +399,18 @@
   let configLoaded = false;
   let currentConfig = { style: 2, text_color: 'white', width: 640, audio_gain: 2.2, monitor: 0, anchor: 'center',
                         position_saved: false, default_x: null, default_y: null,
-                        topmost: true, locked: false, click_through: false, snap: true };
+                        topmost: true, locked: false, click_through: false, snap: true,
+                        display_mode: 'lyrics', caption_engine: 'windows', whisper_model: 'small',
+                        auto_launch_translator: true, livecaptions_translator_path: '', translation_mode: false };
+  let latestTranslationStatus = { mode: 'lyrics', engine: 'windows', model: 'small', enabled: false, connected: false, loading: false, device: '', lang: '', lang_label: '', source: '' };
 
   const $ = (id) => document.getElementById(id);
   const stylesGrid = $('stylesGrid'), textColorControl = $('textColorControl');
+  const displayModeControl = $('displayModeControl'), captionEngineControl = $('captionEngineControl');
+  const whisperModelRow = $('whisperModelRow'), whisperModelControl = $('whisperModelControl');
+  const windowsTranslatorRow = $('windowsTranslatorRow');
+  const autoLaunchTranslatorSw = $('autoLaunchTranslatorSw'), translatorPathInput = $('translatorPathInput'), translatorPathSaveBtn = $('translatorPathSaveBtn');
+  const translationStatusBox = $('translationStatusBox');
   const widthSlider = $('widthSlider'), widthDisplay = $('widthDisplay');
   const gainSlider = $('gainSlider'), gainDisplay = $('gainDisplay');
   const monSel = $('monSel'), anchorCtl = $('anchorCtl'), posX = $('posX'), posY = $('posY');
@@ -390,6 +439,100 @@
     }
   }
 
+  function escapeHtml(s) {
+    return String(s || '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+  }
+
+  function normalizeDisplayMode(mode) {
+    return (mode === 'original' || mode === 'translation') ? mode : 'lyrics';
+  }
+  function normalizeCaptionEngine(engine) {
+    return engine === 'whisper' ? 'whisper' : 'windows';
+  }
+  function normalizeWhisperModel(model) {
+    return model === 'medium' ? 'medium' : 'small';
+  }
+
+  function updateDisplayModeUI(mode, status) {
+    const activeMode = normalizeDisplayMode(mode);
+    if (status && typeof status === 'object') {
+      if (status.connected !== undefined) latestTranslationStatus.connected = !!status.connected;
+      if (status.loading !== undefined) latestTranslationStatus.loading = !!status.loading;
+      if (status.source !== undefined) latestTranslationStatus.source = String(status.source || '');
+      if (status.device !== undefined) latestTranslationStatus.device = String(status.device || '');
+      if (status.lang !== undefined) latestTranslationStatus.lang = String(status.lang || '');
+      if (status.lang_label !== undefined) latestTranslationStatus.lang_label = String(status.lang_label || '');
+      if (status.enabled !== undefined) latestTranslationStatus.enabled = !!status.enabled;
+      if (status.mode) latestTranslationStatus.mode = normalizeDisplayMode(status.mode);
+      if (status.engine) {
+        latestTranslationStatus.engine = normalizeCaptionEngine(status.engine);
+        currentConfig.caption_engine = latestTranslationStatus.engine;
+      }
+      if (status.model) {
+        latestTranslationStatus.model = normalizeWhisperModel(status.model);
+        currentConfig.whisper_model = latestTranslationStatus.model;
+      }
+    }
+    const activeEngine = normalizeCaptionEngine(currentConfig.caption_engine || latestTranslationStatus.engine);
+    const activeModel = normalizeWhisperModel(currentConfig.whisper_model || latestTranslationStatus.model);
+
+    if (displayModeControl) {
+      displayModeControl.querySelectorAll('.seg-btn').forEach(b => {
+        b.classList.toggle('active', b.dataset.mode === activeMode);
+      });
+    }
+    if (captionEngineControl) {
+      captionEngineControl.querySelectorAll('.seg-btn').forEach(b => {
+        b.classList.toggle('active', b.dataset.engine === activeEngine);
+      });
+    }
+    if (whisperModelControl) {
+      whisperModelControl.querySelectorAll('.seg-btn').forEach(b => {
+        b.classList.toggle('active', b.dataset.model === activeModel);
+      });
+    }
+    if (whisperModelRow) {
+      whisperModelRow.style.display = activeEngine === 'whisper' ? '' : 'none';
+    }
+    if (windowsTranslatorRow) {
+      windowsTranslatorRow.style.display = activeEngine === 'windows' ? '' : 'none';
+    }
+    if (translationStatusBox) {
+      const conn = !!latestTranslationStatus.connected;
+      const loading = !!latestTranslationStatus.loading;
+      const devLabel = latestTranslationStatus.device ? `・${escapeHtml(latestTranslationStatus.device.toUpperCase())}` : '';
+      const langTxt = latestTranslationStatus.lang
+        ? `偵測語言：${escapeHtml(latestTranslationStatus.lang_label || latestTranslationStatus.lang)} (${escapeHtml(latestTranslationStatus.lang)})`
+        : '偵測語言：自動偵測中';
+      const src = escapeHtml(latestTranslationStatus.source || (activeEngine === 'whisper' ? `本機 Whisper (${activeModel}${devLabel})` : (activeMode === 'original' ? 'Windows 即時字幕' : 'LiveCaptions Translator')));
+      const modeDesc = activeMode === 'original' ? '原文字幕（未翻譯即時原文）' : '譯文字幕（僅譯文）';
+
+      if (activeMode === 'lyrics') {
+        if (activeEngine === 'whisper') {
+          translationStatusBox.innerHTML = `🎵 <b>目前為歌詞模式</b>｜已選擇「本機 Whisper (${activeModel})」，切換原文字幕或譯文字幕時將自動啟動多語辨識`;
+        } else {
+          translationStatusBox.innerHTML = `🎵 <b>目前為歌詞模式</b>｜維持聽歌原文歌詞與系統音訊提示，可隨時手動切換原文字幕或譯文字幕`;
+        }
+      } else if (activeEngine === 'whisper') {
+        if (loading) {
+          translationStatusBox.innerHTML = `⏳ <b>正在載入本機 Whisper (${activeModel})...</b>｜首次載入 RTX 顯卡模型約需 2～4 秒，完成後自動開始辨識`;
+        } else if (conn) {
+          translationStatusBox.innerHTML = `🟢 <b>已連線：${src}</b>｜${langTxt}｜${modeDesc}（維持 44px 單行與自動斷句快切）`;
+        } else {
+          translationStatusBox.innerHTML = `⚪ <b>本機 Whisper (${activeModel}) 待命中</b>｜等待系統音訊或側車連線（${escapeHtml(latestTranslationStatus.source || '就緒中')}）`;
+        }
+      } else if (activeMode === 'translation' && conn) {
+        translationStatusBox.innerHTML = `🟢 <b>已連線：${src}</b>｜譯文字幕模式（僅譯文・維持 44px 單行與自動斷句快切）`;
+      } else if (activeMode === 'translation') {
+        translationStatusBox.innerHTML = `⚪ <b>譯文字幕模式已開啟</b>｜未偵測到 LiveCaptions Translator（開啟後即自動同步譯文；維持 44px 單行・自動斷句快切）`;
+      } else if (activeMode === 'original' && conn) {
+        translationStatusBox.innerHTML = `🟢 <b>已連線：${src}</b>｜原文字幕模式（未翻譯即時原文・維持 44px 單行與自動斷句快切）`;
+      } else {
+        translationStatusBox.innerHTML = `⚪ <b>原文字幕模式已開啟</b>｜未偵測到來源（請開啟 Windows 即時字幕 Win+Ctrl+L 或 LiveCaptions Translator）`;
+      }
+    }
+  }
+
   function connectHost() {
     try {
       socket = new WebSocket('ws://127.0.0.1:8974');
@@ -398,6 +541,7 @@
         socket.send(JSON.stringify({ cmd: 'get_monitors' }));
         socket.send(JSON.stringify({ cmd: 'get_system' }));
         socket.send(JSON.stringify({ cmd: 'read_current_position' }));
+        socket.send(JSON.stringify({ cmd: 'get_translation_status' }));
       };
       socket.onmessage = (event) => {
         try {
@@ -407,6 +551,14 @@
           else if (data.cmd === 'monitors' && data.monitors) populateMonitors(data.monitors);
           else if (data.cmd === 'system') applySystem(data);
           else if (data.cmd === 'lyrics_status') applyLyricsStatus(data.status || {});
+          else if (data.cmd === 'set_display_mode' || data.cmd === 'set_translation_mode' || data.cmd === 'translation_status') {
+            const nextMode = data.mode
+              ? normalizeDisplayMode(data.mode)
+              : (data.enabled ? 'translation' : 'lyrics');
+            currentConfig.display_mode = nextMode;
+            currentConfig.translation_mode = (nextMode === 'translation');
+            updateDisplayModeUI(nextMode, data);
+          }
         } catch (e) {}
       };
       socket.onerror = () => setTimeout(connectHost, 1200);
@@ -536,6 +688,20 @@
     if (currentConfig.x !== undefined && currentConfig.x !== null) posX.value = currentConfig.x;
     if (currentConfig.y !== undefined && currentConfig.y !== null) posY.value = currentConfig.y;
     document.querySelectorAll('[data-flag]').forEach(cb => { const k = cb.dataset.flag; if (currentConfig[k] !== undefined) cb.checked = !!currentConfig[k]; });
+    const loadedMode = (currentConfig.display_mode === 'original' || currentConfig.display_mode === 'translation' || currentConfig.display_mode === 'lyrics')
+      ? currentConfig.display_mode
+      : (currentConfig.translation_mode ? 'translation' : 'lyrics');
+    currentConfig.display_mode = loadedMode;
+    currentConfig.translation_mode = (loadedMode === 'translation');
+    currentConfig.caption_engine = normalizeCaptionEngine(currentConfig.caption_engine);
+    currentConfig.whisper_model = normalizeWhisperModel(currentConfig.whisper_model);
+    if (autoLaunchTranslatorSw) {
+      autoLaunchTranslatorSw.checked = currentConfig.auto_launch_translator !== false;
+    }
+    if (translatorPathInput) {
+      translatorPathInput.value = currentConfig.livecaptions_translator_path || '';
+    }
+    updateDisplayModeUI(loadedMode);
     updatePositionStatusUI();
   }
 
@@ -556,6 +722,54 @@
       sendCmd({ cmd: 'set_text_color', color: col });
     });
   });
+  if (displayModeControl) {
+    displayModeControl.querySelectorAll('.seg-btn').forEach(btn => {
+      btn.addEventListener('click', () => {
+        const mode = normalizeDisplayMode(btn.dataset.mode);
+        currentConfig.display_mode = mode;
+        currentConfig.translation_mode = (mode === 'translation');
+        updateDisplayModeUI(mode);
+        sendCmd({ cmd: 'set_display_mode', mode });
+      });
+    });
+  }
+  if (captionEngineControl) {
+    captionEngineControl.querySelectorAll('.seg-btn').forEach(btn => {
+      btn.addEventListener('click', () => {
+        const engine = normalizeCaptionEngine(btn.dataset.engine);
+        currentConfig.caption_engine = engine;
+        updateDisplayModeUI(currentConfig.display_mode, { engine, connected: false, loading: engine === 'whisper' && currentConfig.display_mode !== 'lyrics', lang: '', lang_label: '' });
+        sendCmd({ cmd: 'set_caption_engine', engine });
+      });
+    });
+  }
+  if (whisperModelControl) {
+    whisperModelControl.querySelectorAll('.seg-btn').forEach(btn => {
+      btn.addEventListener('click', () => {
+        const model = normalizeWhisperModel(btn.dataset.model);
+        currentConfig.whisper_model = model;
+        updateDisplayModeUI(currentConfig.display_mode, { model, loading: currentConfig.caption_engine === 'whisper' && currentConfig.display_mode !== 'lyrics' });
+        sendCmd({ cmd: 'set_whisper_model', model });
+      });
+    });
+  }
+  if (autoLaunchTranslatorSw) {
+    autoLaunchTranslatorSw.addEventListener('change', () => {
+      currentConfig.auto_launch_translator = autoLaunchTranslatorSw.checked;
+      sendCmd({ cmd: 'set_translator_auto', auto_launch_translator: autoLaunchTranslatorSw.checked });
+    });
+  }
+  if (translatorPathSaveBtn) {
+    const saveTranslatorPath = () => {
+      const p = (translatorPathInput ? translatorPathInput.value : '').trim();
+      currentConfig.livecaptions_translator_path = p;
+      sendCmd({ cmd: 'set_translator_auto', livecaptions_translator_path: p });
+    };
+    translatorPathSaveBtn.addEventListener('click', saveTranslatorPath);
+    if (translatorPathInput) {
+      translatorPathInput.addEventListener('keydown', (e) => { if (e.key === 'Enter') saveTranslatorPath(); });
+    }
+  }
   widthSlider.addEventListener('input', (e) => {
     const v = parseInt(e.target.value); widthDisplay.textContent = `${v} px`; currentConfig.width = v; fillSlider(widthSlider);
     sendCmd({ cmd: 'set_width', width: v });

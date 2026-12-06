@@ -2,6 +2,15 @@
 
 本文件記錄 **Taskbar Liquid Lyrics（工作列液態玻璃歌詞器）** 的正式版本發行與架構基準。
 
+## [v1.2.0] - 2026-12-06
+
+### 新增功能與架構升級
+- **三模式手動切換（歌詞 / 原文字幕 / 譯文字幕）**：於外觀控制中心與系統匣右鍵選單提供純手動三模式切換，啟用字幕模式時自動隱藏專輯圖與歌名跑馬燈，不被瀏覽器媒體搶佔版面。
+- **固定 `44 px` 單行智慧斷句與快切 (`CaptionPacer`)**：依膠囊實際像素寬度於標點處分段，串流逐字增長時就地更新不閃爍，字句積壓時自動縮短停留時間並快跳落後段落。
+- **Windows UIA 字幕讀取與背景自動調用**：透過 .NET `UIAutomationClient` 讀取 `LiveCaptions Translator`（主視窗與懸浮窗）及 Windows 11 內建即時字幕；新增 `auto_launch_translator` 與背景最小化（`SW_SHOWMINNOACTIVE`）機制，未開翻譯器時可自動於背景喚起並縮到背景，結束或切離時只關閉由本程式啟動的實例。
+- **按需本機 Whisper CUDA 側車 (`whisper_worker.py`)**：整合 RTX CUDA 12 `float16` `faster-whisper`（`small` / `medium`）、Silero VAD 與語種防跳平滑，支援跨語種自動辨識與 Google gtx 繁中翻譯節流；切回歌詞模式或 Windows 引擎時立即結束側車並釋放 VRAM。
+- **雙語技術文件對齊**：補齊英文原版 `README.md` 與繁體中文 `README_zh.md`。
+
 ## [v1.0.0] - 2026-11-18
 
 ### 核心功能與架構里程碑

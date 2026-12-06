@@ -24,6 +24,7 @@ import logging
 import warnings
 import threading
 import subprocess
+import shutil
 import numpy as np
 
 # 1. 讓 WebView2 預設背景為純透明（必須在 import webview 前設定）
@@ -121,7 +122,7 @@ UI_URL = "file:///" + local_html.replace("\\", "/")
 settings_html = os.path.join(UI_DIR, "settings.html")
 SETTINGS_URL = "file:///" + settings_html.replace("\\", "/")
 
-APP_VERSION = "1.0.0"
+APP_VERSION = "1.2.0"
 APP_NAME = "TaskbarLiquidLyrics"
 APP_DISPLAY_NAME = "工作列液態玻璃歌詞器"
 
@@ -162,6 +163,8 @@ gdi32.GetRgnBox.argtypes = [ctypes.c_void_p, ctypes.POINTER(wintypes.RECT)]
 gdi32.DeleteObject.argtypes = [ctypes.c_void_p]
 user32.GetWindowRgn.argtypes = [wintypes.HWND, ctypes.c_void_p]
 user32.GetWindowRect.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.RECT)]
+user32.ShowWindow.argtypes = [wintypes.HWND, ctypes.c_int]
+user32.ShowWindow.restype = wintypes.BOOL
 
 _EnumChildProc = ctypes.WINFUNCTYPE(ctypes.c_bool, wintypes.HWND, wintypes.LPARAM)
 
@@ -694,16 +697,38 @@ def load_config():
         "snap": True,
         "edge_test": False,
         "extend_frame": True,
-        "shortcut_auto_done": False   # v1.1.1：首次啟動自動建立桌面捷徑只做一次 (使用者刪除後不會再偷偷生回來)
+        "shortcut_auto_done": False,   # v1.1.1：首次啟動自動建立桌面捷徑只做一次 (使用者刪除後不會再偷偷生回來)
+        "display_mode": "lyrics",
+        "caption_engine": "windows",
+        "whisper_model": "small",
+        "auto_launch_translator": True,
+        "livecaptions_translator_path": "",
+        "translation_mode": False,
     }
+    saved_has_display_mode = False
     if os.path.isfile(CONFIG_FILE):
         try:
             with open(CONFIG_FILE, "r", encoding="utf-8") as f:
                 saved = json.load(f)
                 if isinstance(saved, dict):
+                    saved_has_display_mode = saved.get("display_mode") in ("lyrics", "original", "translation")
                     default_cfg.update(saved)
         except Exception:
             logging.exception("Failed to load config.json")
+    if saved_has_display_mode:
+        mode = str(default_cfg["display_mode"]).strip().lower()
+    else:
+        mode = "translation" if default_cfg.get("translation_mode") else "lyrics"
+    default_cfg["display_mode"] = mode
+    default_cfg["translation_mode"] = (mode == "translation")
+    if str(default_cfg.get("caption_engine", "")).strip().lower() not in ("windows", "whisper"):
+        default_cfg["caption_engine"] = "windows"
+    else:
+        default_cfg["caption_engine"] = str(default_cfg["caption_engine"]).strip().lower()
+    if str(default_cfg.get("whisper_model", "")).strip().lower() not in ("small", "medium"):
+        default_cfg["whisper_model"] = "small"
+    else:
+        default_cfg["whisper_model"] = str(default_cfg["whisper_model"]).strip().lower()
     default_cfg["height"] = 44
     if default_cfg.get("width", 640) < 400 or default_cfg.get("width", 640) > 800:
         default_cfg["width"] = 640
@@ -853,8 +878,8 @@ def raw_input_wheel_worker(cfg):
                 break
             if msg.message != 0x00FF:  # WM_INPUT
                 continue
-            # 僅在點擊穿透開啟、膠囊可見時由 RawInput 接手滾輪 (未穿透時由 WebView2 DOM wheel 直接處理)
-            if not cfg.get("click_through") or _standby_os_hidden or not _main_hwnd:
+            # 僅在點擊穿透開啟、膠囊可見且為歌詞模式時由 RawInput 接手滾輪 (未穿透時由 WebView2 DOM wheel 直接處理)
+            if not cfg.get("click_through") or cfg.get("display_mode", "lyrics") != "lyrics" or _standby_os_hidden or not _main_hwnd:
                 continue
             sz = wintypes.UINT(raw_sz)
             res = raw_u32.GetRawInputData(
@@ -1230,6 +1255,595 @@ def media_worker(window):
     except Exception:
         logging.exception("media_worker asyncio.run failed")
 
+
+# 2.5 即時字幕 / 翻譯讀取 (Windows UIA 或 本機 Whisper Sidecar)
+_translation_state = {
+    "mode": "lyrics",
+    "engine": "windows",
+    "model": "small",
+    "enabled": False,
+    "connected": False,
+    "loading": False,
+    "device": "",
+    "lang": "",
+    "lang_label": "",
+    "source": "",
+    "text": "",
+    "paused": False,
+}
+_translation_wake = threading.Event()
+_webview_ready = threading.Event()
+whisper_sockets = set()
+_whisper_proc = None
+_whisper_proc_model = None
+_whisper_lock = threading.Lock()
+_launched_translator_proc = None
+_launched_translator_pid = None
+_translator_last_launch_at = 0.0
+_translator_minimized_hwnds = set()
+_translator_lock = threading.Lock()
+
+
+def _normalize_display_mode(mode):
+    m = str(mode or "lyrics").strip().lower()
+    return m if m in ("lyrics", "original", "translation") else "lyrics"
+
+
+def _normalize_caption_engine(engine):
+    e = str(engine or "windows").strip().lower()
+    return e if e in ("windows", "whisper") else "windows"
+
+
+def _normalize_whisper_model(model):
+    m = str(model or "small").strip().lower()
+    return m if m in ("small", "medium") else "small"
+
+
+def _translation_status_payload(cfg):
+    mode = _normalize_display_mode(cfg.get("display_mode"))
+    engine = _normalize_caption_engine(cfg.get("caption_engine"))
+    model = _normalize_whisper_model(cfg.get("whisper_model"))
+    return {
+        "cmd": "translation_status",
+        "mode": mode,
+        "engine": engine,
+        "model": model,
+        "enabled": mode != "lyrics",
+        "connected": bool(_translation_state.get("connected", False)),
+        "loading": bool(_translation_state.get("loading", False)),
+        "device": str(_translation_state.get("device", "")),
+        "lang": str(_translation_state.get("lang", "")),
+        "lang_label": str(_translation_state.get("lang_label", "")),
+        "source": str(_translation_state.get("source", "")),
+        "text": str(_translation_state.get("text", "")),
+    }
+
+
+def _display_mode_payload(cfg):
+    st = _translation_status_payload(cfg)
+    st["cmd"] = "set_display_mode"
+    return st
+
+
+def _apply_display_mode(cfg, mode, save=True):
+    norm_mode = _normalize_display_mode(mode)
+    prev_mode = _normalize_display_mode(cfg.get("display_mode"))
+    cfg["display_mode"] = norm_mode
+    cfg["translation_mode"] = (norm_mode == "translation")
+    _translation_state["mode"] = norm_mode
+    _translation_state["enabled"] = (norm_mode != "lyrics")
+    if norm_mode != prev_mode:
+        _translation_state["text"] = ""
+        _translation_state["paused"] = False
+    if save:
+        save_config(cfg)
+    _translation_wake.set()
+    return norm_mode
+
+
+def _send_to_whisper_sockets(payload_dict):
+    if _ws_loop is None or not whisper_sockets:
+        return
+    try:
+        msg_str = json.dumps(payload_dict, ensure_ascii=False)
+        async def _send():
+            for ws in list(whisper_sockets):
+                try:
+                    await ws.send(msg_str)
+                except Exception:
+                    whisper_sockets.discard(ws)
+        _ws_loop.call_soon_threadsafe(lambda: _ws_loop.create_task(_send()))
+    except Exception:
+        pass
+
+
+def _find_whisper_python():
+    candidates = []
+    local_app = os.environ.get("LOCALAPPDATA", "")
+    if local_app:
+        candidates.append(os.path.join(local_app, "Programs", "Python", "Python312", "python.exe"))
+    which_py = shutil.which("python")
+    if which_py:
+        candidates.append(which_py)
+    if not getattr(sys, "frozen", False):
+        candidates.append(sys.executable)
+    for c in candidates:
+        if c and os.path.isfile(c):
+            return c
+    return None
+
+
+def _find_whisper_worker():
+    for root in (BASE_DIR, BUNDLE_DIR):
+        p = os.path.join(root, "whisper_worker.py")
+        if os.path.isfile(p):
+            return p
+    return None
+
+
+def _stop_whisper_worker():
+    global _whisper_proc, _whisper_proc_model
+    _send_to_whisper_sockets({"cmd": "whisper_stop"})
+    with _whisper_lock:
+        proc = _whisper_proc
+        _whisper_proc = None
+        _whisper_proc_model = None
+    if proc is not None:
+        try:
+            if proc.poll() is None:
+                proc.terminate()
+                try:
+                    proc.wait(timeout=1.5)
+                except Exception:
+                    proc.kill()
+        except Exception:
+            logging.debug("_stop_whisper_worker cleanup error", exc_info=True)
+    _translation_state["loading"] = False
+
+
+def _sync_whisper_worker(cfg):
+    global _whisper_proc, _whisper_proc_model
+    mode = _normalize_display_mode(cfg.get("display_mode"))
+    engine = _normalize_caption_engine(cfg.get("caption_engine"))
+    model = _normalize_whisper_model(cfg.get("whisper_model"))
+    _translation_state["engine"] = engine
+    _translation_state["model"] = model
+
+    if mode == "lyrics" or engine != "whisper":
+        _stop_whisper_worker()
+        if engine != "whisper":
+            _translation_state["device"] = ""
+            _translation_state["lang"] = ""
+            _translation_state["lang_label"] = ""
+        return
+
+    with _whisper_lock:
+        running_same = (_whisper_proc is not None and _whisper_proc.poll() is None and _whisper_proc_model == model)
+    if running_same:
+        _send_to_whisper_sockets({"cmd": "whisper_control", "mode": mode})
+        return
+
+    _stop_whisper_worker()
+    py = _find_whisper_python()
+    script = _find_whisper_worker()
+    if not py or not script:
+        logging.warning(f"Cannot launch Whisper sidecar: python={py!r} script={script!r}")
+        _translation_state["loading"] = False
+        _translation_state["connected"] = False
+        _translation_state["source"] = "未找到 Python 3.12 或 whisper_worker.py"
+        broadcast_ws_threadsafe(_translation_status_payload(cfg))
+        return
+
+    _translation_state["loading"] = True
+    _translation_state["connected"] = False
+    _translation_state["device"] = ""
+    _translation_state["lang"] = ""
+    _translation_state["lang_label"] = ""
+    _translation_state["source"] = f"本機 Whisper ({model})"
+    broadcast_ws_threadsafe(_translation_status_payload(cfg))
+
+    try:
+        proc = subprocess.Popen(
+            [py, script, "--ws", "ws://127.0.0.1:8974", "--mode", mode, "--model", model],
+            cwd=BASE_DIR,
+            creationflags=0x08000000,
+        )
+        with _whisper_lock:
+            _whisper_proc = proc
+            _whisper_proc_model = model
+        logging.info(f"Spawned whisper_worker sidecar pid={proc.pid} mode={mode} model={model}")
+    except Exception:
+        logging.exception("Failed to spawn whisper_worker sidecar")
+        _translation_state["loading"] = False
+        _translation_state["connected"] = False
+        _translation_state["source"] = "Whisper 側車啟動失敗"
+        broadcast_ws_threadsafe(_translation_status_payload(cfg))
+
+
+def _find_livecaptions_translator_exe(cfg, search_roots=None):
+    """尋找 LiveCaptionsTranslator 執行檔（先看設定檔自訂路徑，否則動態掃描常見使用者資料夾）。"""
+    custom = str((cfg or {}).get("livecaptions_translator_path") or "").strip().strip('"')
+    if custom and os.path.isfile(custom):
+        return custom
+    if search_roots is None:
+        home = os.path.expanduser("~")
+        search_roots = [
+            BASE_DIR,
+            os.path.join(home, "Videos"),
+            os.path.join(home, "Downloads"),
+            os.path.join(home, "Desktop"),
+            os.path.join(home, "Documents"),
+        ]
+    for root in search_roots:
+        if not root or not os.path.isdir(root):
+            continue
+        root_depth = root.rstrip("\\/").count(os.sep)
+        for cur_dir, dirs, files in os.walk(root):
+            depth = cur_dir.rstrip("\\/").count(os.sep) - root_depth
+            if depth >= 2:
+                dirs[:] = []
+            for fn in files:
+                low = fn.lower()
+                if low.endswith(".exe") and "livecaptionstranslator" in low:
+                    return os.path.join(cur_dir, fn)
+    return None
+
+
+def _minimize_hwnd_background(hwnd):
+    """以 SW_SHOWMINNOACTIVE (7) 在不搶焦點的情況下最小化背景視窗。"""
+    try:
+        if hwnd:
+            user32.ShowWindow(wintypes.HWND(int(hwnd)), 7)
+            return True
+    except Exception:
+        logging.debug("_minimize_hwnd_background failed", exc_info=True)
+    return False
+
+
+def _ensure_livecaptions_translator_running(cfg):
+    """若使用者未手動開啟 LiveCaptionsTranslator，依設定自動於背景啟動。"""
+    global _launched_translator_proc, _launched_translator_pid, _translator_last_launch_at
+    if not bool(cfg.get("auto_launch_translator", True)):
+        return False
+    with _translator_lock:
+        if _launched_translator_proc is not None and _launched_translator_proc.poll() is None:
+            return False
+        now = time.monotonic()
+        if now - _translator_last_launch_at < 15.0:
+            return False
+        exe_path = _find_livecaptions_translator_exe(cfg)
+        if not exe_path:
+            return False
+        _translator_last_launch_at = now
+        try:
+            proc = subprocess.Popen([exe_path], cwd=os.path.dirname(exe_path))
+            _launched_translator_proc = proc
+            _launched_translator_pid = int(proc.pid)
+            _translator_minimized_hwnds.clear()
+            logging.info(f"[UIA] Auto-launched LiveCaptionsTranslator pid={proc.pid} path={exe_path}")
+        except Exception:
+            logging.exception("Failed to auto-launch LiveCaptionsTranslator")
+            return False
+    _translation_state["source"] = "正在背景啟動 LiveCaptions Translator..."
+    broadcast_ws_threadsafe(_translation_status_payload(cfg))
+    return True
+
+
+def _stop_auto_launched_translator():
+    """僅關閉由本程式自動背景啟動的 LiveCaptionsTranslator（不影響使用者自己開啟的實例）。"""
+    global _launched_translator_proc, _launched_translator_pid
+    with _translator_lock:
+        proc = _launched_translator_proc
+        hwnds = list(_translator_minimized_hwnds)
+        _launched_translator_proc = None
+        _launched_translator_pid = None
+        _translator_minimized_hwnds.clear()
+    if proc is None:
+        return
+    try:
+        if proc.poll() is None:
+            for hwnd in hwnds:
+                try:
+                    user32.PostMessageW(wintypes.HWND(int(hwnd)), 0x0010, 0, 0)  # WM_CLOSE
+                except Exception:
+                    pass
+            try:
+                proc.wait(timeout=1.5)
+            except Exception:
+                if proc.poll() is None:
+                    proc.terminate()
+                    try:
+                        proc.wait(timeout=1.0)
+                    except Exception:
+                        proc.kill()
+            logging.info("[UIA] Stopped auto-launched LiveCaptionsTranslator")
+    except Exception:
+        logging.debug("_stop_auto_launched_translator cleanup error", exc_info=True)
+
+
+def extract_translated_caption_text(raw_text, is_overlay=False):
+    """正規化 LiveCaptionsTranslator / Windows 即時字幕的文字。回傳 (clean_text, is_paused)。"""
+    if raw_text is None:
+        return "", False
+    text = re.sub(r"[\u200b-\u200f\ufeff]", "", str(raw_text))
+    text = text.replace("\r\n", "\n").replace("\r", "\n").strip()
+    if not text:
+        return "", False
+    if re.fullmatch(r"\[[^\]]{1,32}\]", text):
+        return "", True
+    if is_overlay:
+        cleaned_lines = []
+        for ln in text.split("\n"):
+            ln = re.sub(r"^(?:\[[^\]]{1,32}\]\s*)+", "", ln.strip()).strip()
+            if ln:
+                cleaned_lines.append(ln)
+        text = cleaned_lines[-1] if cleaned_lines else ""
+    else:
+        text = re.sub(r"^(?:\[[^\]]{1,32}\]\s*)+", "", text)
+    text = re.sub(r"\s+", " ", text).strip()
+    return text, False
+
+
+def live_translation_worker(cfg):
+    """透過 .NET UIAutomationClient 讀取 LiveCaptionsTranslator / Windows 即時字幕並推播給膠囊。"""
+    uia_ready = False
+    AutomationElement = None
+    TreeScope = None
+    PropertyCondition = None
+    Process = None
+    NetInt32 = None
+
+    cached_elem = None
+    cached_pid = None
+    cached_source = ""
+    cached_is_overlay = False
+    active_mode = _normalize_display_mode(cfg.get("display_mode"))
+    last_sent_text = ""
+    last_err_log_at = 0.0
+
+    def log_uia_warning(msg, exc=None):
+        nonlocal last_err_log_at
+        now = time.monotonic()
+        if now - last_err_log_at >= 10.0:
+            last_err_log_at = now
+            if exc is not None:
+                logging.warning(f"[UIA] {msg}: {exc}")
+            else:
+                logging.warning(f"[UIA] {msg}")
+
+    def ensure_uia():
+        nonlocal uia_ready, AutomationElement, TreeScope, PropertyCondition, Process, NetInt32
+        if uia_ready:
+            return True
+        try:
+            import clr
+            clr.AddReference("UIAutomationClient, Version=4.0.0.0, Culture=neutral, PublicKeyToken=31bf3856ad364e35")
+            clr.AddReference("UIAutomationTypes, Version=4.0.0.0, Culture=neutral, PublicKeyToken=31bf3856ad364e35")
+            from System import Int32 as SysInt32
+            from System.Windows.Automation import (
+                AutomationElement as AE,
+                TreeScope as TS,
+                PropertyCondition as PC,
+            )
+            from System.Diagnostics import Process as DiagProcess
+            AutomationElement = AE
+            TreeScope = TS
+            PropertyCondition = PC
+            Process = DiagProcess
+            NetInt32 = SysInt32
+            uia_ready = True
+            logging.info("UIAutomationClient loaded for live_translation_worker")
+            return True
+        except Exception:
+            logging.exception("Failed to initialize .NET UIAutomationClient")
+            return False
+
+    def search_pids_for_aid(pids, aid, prefer_name="", prefer_class="", fallback_label="Overlay Window", is_live_captions=False):
+        if not pids:
+            return None, None, "", False, 0
+        root = AutomationElement.RootElement
+        aid_cond = PropertyCondition(AutomationElement.AutomationIdProperty, aid)
+        fallback = None
+
+        for pid in pids:
+            try:
+                pid_cond = PropertyCondition(AutomationElement.ProcessIdProperty, NetInt32(int(pid)))
+                windows = root.FindAll(TreeScope.Children, pid_cond)
+                if not windows:
+                    continue
+                for i in range(windows.Count):
+                    win = windows[i]
+                    try:
+                        win_name = str(win.Current.Name or "")
+                    except Exception:
+                        win_name = ""
+                    try:
+                        win_cls = str(win.Current.ClassName or "")
+                    except Exception:
+                        win_cls = ""
+                    try:
+                        win_hwnd = int(win.Current.NativeWindowHandle or 0)
+                    except Exception:
+                        win_hwnd = 0
+                    elem = win.FindFirst(TreeScope.Descendants, aid_cond)
+                    if elem is None:
+                        continue
+                    if is_live_captions:
+                        if prefer_class and win_cls == prefer_class:
+                            return elem, pid, "Windows 即時字幕", True, win_hwnd
+                        if fallback is None:
+                            fallback = (elem, pid, "Windows 即時字幕", True, win_hwnd)
+                    else:
+                        if prefer_name and prefer_name in win_name:
+                            return elem, pid, prefer_name, False, win_hwnd
+                        if fallback is None:
+                            fallback = (elem, pid, win_name or fallback_label, True, win_hwnd)
+            except Exception as exc:
+                log_uia_warning(f"search_pids_for_aid({aid}) failed", exc)
+                continue
+
+        if fallback is not None:
+            return fallback
+        return None, None, "", False, 0
+
+    def find_target_element(target_mode):
+        translator_pids = []
+        livecaptions_pids = []
+        procs = Process.GetProcesses()
+        for p in procs:
+            try:
+                pname = str(p.ProcessName or "").lower()
+                if pname.startswith("livecaptionstranslator"):
+                    translator_pids.append(int(p.Id))
+                elif pname == "livecaptions":
+                    livecaptions_pids.append(int(p.Id))
+            except Exception:
+                pass
+            finally:
+                try:
+                    p.Dispose()
+                except Exception:
+                    pass
+
+        has_translator = bool(translator_pids)
+        has_livecaptions = bool(livecaptions_pids)
+
+        if target_mode == "translation":
+            elem, pid, src, is_ov, hwnd = search_pids_for_aid(
+                translator_pids,
+                "TranslatedCaption",
+                prefer_name="LiveCaptions Translator",
+                fallback_label="Overlay Window",
+            )
+            return elem, pid, src, is_ov, hwnd, has_translator, has_livecaptions
+
+        if target_mode == "original":
+            found = search_pids_for_aid(
+                translator_pids,
+                "OriginalCaption",
+                prefer_name="LiveCaptions Translator",
+                fallback_label="Overlay Window",
+            )
+            if found[0] is not None:
+                return (*found, has_translator, has_livecaptions)
+            found_lc = search_pids_for_aid(
+                livecaptions_pids,
+                "CaptionsTextBlock",
+                prefer_class="LiveCaptionsDesktopWindow",
+                is_live_captions=True,
+            )
+            return (*found_lc, has_translator, has_livecaptions)
+
+        return None, None, "", False, 0, has_translator, has_livecaptions
+
+    def publish_status(connected, source=""):
+        changed = (_translation_state.get("connected") != connected or _translation_state.get("source") != source)
+        _translation_state["connected"] = connected
+        _translation_state["source"] = source
+        if not connected:
+            _translation_state["text"] = ""
+            _translation_state["paused"] = False
+        if changed:
+            broadcast_ws_threadsafe(_translation_status_payload(cfg))
+
+    while audio_state.get("running", False):
+        mode = _normalize_display_mode(cfg.get("display_mode"))
+        engine = _normalize_caption_engine(cfg.get("caption_engine"))
+        _translation_state["mode"] = mode
+        _translation_state["engine"] = engine
+        _translation_state["enabled"] = (mode != "lyrics")
+
+        if mode != active_mode:
+            cached_elem = None
+            cached_pid = None
+            cached_source = ""
+            cached_is_overlay = False
+            last_sent_text = ""
+            active_mode = mode
+            if engine == "windows":
+                publish_status(False, "")
+
+        if mode == "lyrics" or engine != "windows":
+            cached_elem = None
+            cached_pid = None
+            cached_source = ""
+            cached_is_overlay = False
+            last_sent_text = ""
+            _stop_auto_launched_translator()
+            if engine == "windows" and (_translation_state.get("connected") or _translation_state.get("source")):
+                publish_status(False, "")
+            _translation_wake.wait(timeout=1.0)
+            _translation_wake.clear()
+            continue
+
+        if not uia_ready and not _webview_ready.is_set():
+            _webview_ready.wait(timeout=0.5)
+            continue
+
+        if not ensure_uia():
+            publish_status(False, "")
+            _translation_wake.wait(timeout=2.0)
+            _translation_wake.clear()
+            continue
+
+        if cached_elem is None:
+            cached_win_hwnd = 0
+            has_translator = False
+            has_livecaptions = False
+            try:
+                cached_elem, cached_pid, cached_source, cached_is_overlay, cached_win_hwnd, has_translator, has_livecaptions = find_target_element(mode)
+            except Exception as exc:
+                log_uia_warning("find_target_element error", exc)
+                cached_elem = None
+
+            if cached_elem is None:
+                if not has_translator and (mode == "translation" or not has_livecaptions):
+                    if _ensure_livecaptions_translator_running(cfg):
+                        _translation_wake.wait(timeout=1.0)
+                        _translation_wake.clear()
+                        continue
+                if not (_launched_translator_proc is not None and _launched_translator_proc.poll() is None):
+                    publish_status(False, "")
+                _translation_wake.wait(timeout=1.0)
+                _translation_wake.clear()
+                continue
+
+            if cached_win_hwnd and cached_pid == _launched_translator_pid and cached_win_hwnd not in _translator_minimized_hwnds:
+                if _minimize_hwnd_background(cached_win_hwnd):
+                    _translator_minimized_hwnds.add(cached_win_hwnd)
+                    logging.info(f"[UIA] Minimized auto-launched LiveCaptions Translator hwnd={cached_win_hwnd}")
+
+            last_sent_text = ""
+            logging.info(f"[UIA] Connected ({mode}) -> source={cached_source!r} pid={cached_pid}")
+            publish_status(True, cached_source)
+
+        try:
+            raw_name = cached_elem.Current.Name
+            clean_text, is_paused = extract_translated_caption_text(raw_name, cached_is_overlay)
+            _translation_state["paused"] = is_paused
+            if clean_text and clean_text != last_sent_text:
+                last_sent_text = clean_text
+                _translation_state["text"] = clean_text
+                broadcast_ws_threadsafe({
+                    "cmd": "live_translation",
+                    "mode": mode,
+                    "text": clean_text,
+                    "connected": True,
+                    "source": cached_source,
+                })
+            time.sleep(0.10)
+        except Exception as exc:
+            log_uia_warning("UIA poll lost target element", exc)
+            cached_elem = None
+            cached_pid = None
+            cached_source = ""
+            cached_is_overlay = False
+            last_sent_text = ""
+            publish_status(False, "")
+            _translation_wake.wait(timeout=0.5)
+            _translation_wake.clear()
+
+
 # 3. WebSockets 通訊中樞 (8974)
 _perf_state = {"n": 0}
 
@@ -1259,10 +1873,18 @@ def wnp_server_worker(window, cfg):
                         data = json.loads(msg)
                         cmd = data.get("cmd")
                         if cmd == "hello":
-                            if data.get("role") == "display":
+                            role = data.get("role")
+                            if role == "display":
                                 display_sockets.add(websocket)
                                 audio_state["force_media_resync"] = True
                                 logging.info("display page registered for audio stream")
+                            elif role == "whisper":
+                                whisper_sockets.add(websocket)
+                                await websocket.send(json.dumps({
+                                    "cmd": "whisper_control",
+                                    "mode": _normalize_display_mode(cfg.get("display_mode")),
+                                }))
+                                logging.info("whisper sidecar registered")
                         elif cmd == "set_standby_os":
                             # Avoid SetLayeredWindowAttributes here: it can conflict with
                             # the per-pixel alpha path. WinForms opacity is applied on UI thread.
@@ -1306,6 +1928,7 @@ def wnp_server_worker(window, cfg):
                         elif cmd == "get_config":
                             await websocket.send(json.dumps({"cmd": "config", "config": cfg}))
                             await websocket.send(json.dumps(system_state()))
+                            await websocket.send(json.dumps(_translation_status_payload(cfg), ensure_ascii=False))
                             if _latest_lyrics_status:
                                 await websocket.send(json.dumps({"cmd": "lyrics_status", "status": _latest_lyrics_status}, ensure_ascii=False))
                             if websocket not in display_sockets:
@@ -1321,6 +1944,81 @@ def wnp_server_worker(window, cfg):
                                             pass
                                     _main_form.BeginInvoke(Action(_wake_for_settings))
                                 await broadcast(json.dumps({"cmd": "wake_capsule"}))
+                        elif cmd == "get_translation_status":
+                            await websocket.send(json.dumps(_translation_status_payload(cfg), ensure_ascii=False))
+                        elif cmd == "set_display_mode":
+                            _apply_display_mode(cfg, data.get("mode"))
+                            _sync_whisper_worker(cfg)
+                            await broadcast(json.dumps(_display_mode_payload(cfg), ensure_ascii=False))
+                        elif cmd == "set_translation_mode":
+                            _apply_display_mode(cfg, "translation" if data.get("enabled") else "lyrics")
+                            _sync_whisper_worker(cfg)
+                            await broadcast(json.dumps(_display_mode_payload(cfg), ensure_ascii=False))
+                        elif cmd == "set_caption_engine":
+                            new_engine = _normalize_caption_engine(data.get("engine"))
+                            if new_engine != _normalize_caption_engine(cfg.get("caption_engine")):
+                                cfg["caption_engine"] = new_engine
+                                _translation_state["engine"] = new_engine
+                                _translation_state["connected"] = False
+                                _translation_state["loading"] = False
+                                _translation_state["device"] = ""
+                                _translation_state["lang"] = ""
+                                _translation_state["lang_label"] = ""
+                                _translation_state["source"] = ""
+                                _translation_state["text"] = ""
+                                save_config(cfg)
+                                _translation_wake.set()
+                            _sync_whisper_worker(cfg)
+                            await broadcast(json.dumps(_display_mode_payload(cfg), ensure_ascii=False))
+                            await broadcast(json.dumps(_translation_status_payload(cfg), ensure_ascii=False))
+                        elif cmd == "set_whisper_model":
+                            new_model = _normalize_whisper_model(data.get("model"))
+                            cfg["whisper_model"] = new_model
+                            _translation_state["model"] = new_model
+                            save_config(cfg)
+                            _sync_whisper_worker(cfg)
+                            await broadcast(json.dumps(_translation_status_payload(cfg), ensure_ascii=False))
+                        elif cmd == "set_translator_auto":
+                            if "auto_launch_translator" in data:
+                                cfg["auto_launch_translator"] = bool(data.get("auto_launch_translator"))
+                            if "livecaptions_translator_path" in data:
+                                cfg["livecaptions_translator_path"] = str(data.get("livecaptions_translator_path") or "").strip()
+                            save_config(cfg)
+                            _translation_wake.set()
+                            await broadcast(json.dumps({"cmd": "config", "config": cfg}, ensure_ascii=False))
+                        elif cmd == "whisper_status":
+                            if _normalize_caption_engine(cfg.get("caption_engine")) == "whisper":
+                                dev = str(data.get("device") or "")
+                                mdl = _normalize_whisper_model(data.get("model") or cfg.get("whisper_model"))
+                                _translation_state["connected"] = bool(data.get("connected", False))
+                                _translation_state["loading"] = bool(data.get("loading", False))
+                                _translation_state["device"] = dev
+                                _translation_state["lang"] = str(data.get("lang") or "")
+                                _translation_state["lang_label"] = str(data.get("lang_label") or "")
+                                _translation_state["source"] = f"本機 Whisper ({mdl}" + (f"・{dev.upper()}" if dev else "") + ")"
+                                await broadcast(json.dumps(_translation_status_payload(cfg), ensure_ascii=False))
+                        elif cmd == "whisper_caption":
+                            cur_mode = _normalize_display_mode(cfg.get("display_mode"))
+                            if _normalize_caption_engine(cfg.get("caption_engine")) == "whisper" and data.get("mode") == cur_mode:
+                                txt = str(data.get("text") or "").strip()
+                                if txt:
+                                    _translation_state["connected"] = True
+                                    _translation_state["loading"] = False
+                                    _translation_state["text"] = txt
+                                    if data.get("lang"):
+                                        _translation_state["lang"] = str(data.get("lang"))
+                                    if data.get("lang_label"):
+                                        _translation_state["lang_label"] = str(data.get("lang_label"))
+                                    await broadcast(json.dumps({
+                                        "cmd": "live_translation",
+                                        "mode": cur_mode,
+                                        "engine": "whisper",
+                                        "text": txt,
+                                        "connected": True,
+                                        "source": str(_translation_state.get("source", "")),
+                                        "lang": str(_translation_state.get("lang", "")),
+                                        "lang_label": str(_translation_state.get("lang_label", "")),
+                                    }, ensure_ascii=False))
                         elif cmd == "get_system":
                             await websocket.send(json.dumps(system_state()))
                         elif cmd == "set_autostart":
@@ -1447,12 +2145,19 @@ def wnp_server_worker(window, cfg):
                                     if cfg.get("x") is not None and cfg.get("y") is not None:
                                         cfg["default_x"] = int(cfg["x"])
                                         cfg["default_y"] = int(cfg["y"])
+                            _apply_display_mode(cfg, cfg.get("display_mode") or ("translation" if cfg.get("translation_mode") else "lyrics"), save=False)
+                            cfg["caption_engine"] = _normalize_caption_engine(cfg.get("caption_engine"))
+                            cfg["whisper_model"] = _normalize_whisper_model(cfg.get("whisper_model"))
                             save_config(cfg)
+                            _sync_whisper_worker(cfg)
                             if _main_hwnd:
                                 apply_behavior(_main_hwnd, cfg)
                                 place_window(_main_hwnd, cfg)
                         elif cmd == "exit_app":
                             audio_state["running"] = False
+                            _stop_whisper_worker()
+                            _stop_auto_launched_translator()
+                            _translation_wake.set()
                             stop_raw_input_wheel_worker()
                             try:
                                 if _tray_icon:
@@ -1480,6 +2185,7 @@ def wnp_server_worker(window, cfg):
         finally:
             active_sockets.discard(websocket)
             display_sockets.discard(websocket)
+            whisper_sockets.discard(websocket)
 
     async def run_server():
         global _ws_loop
@@ -1532,6 +2238,46 @@ def setup_system_tray(window, cfg, hwnd):
         item_settings = menu.Items.Add("⚙️ 開啟外觀控制中心")
         item_settings.Click += lambda s, e: open_settings_process()
 
+        item_mode_lyrics = WinForms.ToolStripMenuItem("🎵 歌詞模式（聽歌原文）")
+        item_mode_orig = WinForms.ToolStripMenuItem("📝 原文字幕模式（即時原文）")
+        item_mode_trans = WinForms.ToolStripMenuItem("🌐 譯文字幕模式（僅譯文）")
+        for itm in (item_mode_lyrics, item_mode_orig, item_mode_trans):
+            itm.CheckOnClick = False
+            menu.Items.Add(itm)
+
+        def _set_mode_from_tray(target_mode):
+            norm_mode = _apply_display_mode(cfg, target_mode)
+            _sync_whisper_worker(cfg)
+            broadcast_ws_threadsafe(_display_mode_payload(cfg))
+            logging.info(f"display_mode switched from tray -> {norm_mode}")
+
+        item_mode_lyrics.Click += lambda s, e: _set_mode_from_tray("lyrics")
+        item_mode_orig.Click += lambda s, e: _set_mode_from_tray("original")
+        item_mode_trans.Click += lambda s, e: _set_mode_from_tray("translation")
+
+        item_engine_whisper = WinForms.ToolStripMenuItem("⚡ 使用本機 Whisper（自動語言）")
+        item_engine_whisper.CheckOnClick = False
+        def _toggle_whisper_from_tray(s, e):
+            cur_eng = _normalize_caption_engine(cfg.get("caption_engine"))
+            new_eng = "windows" if cur_eng == "whisper" else "whisper"
+            cfg["caption_engine"] = new_eng
+            _translation_state["engine"] = new_eng
+            _translation_state["connected"] = False
+            _translation_state["loading"] = False
+            _translation_state["device"] = ""
+            _translation_state["lang"] = ""
+            _translation_state["lang_label"] = ""
+            _translation_state["source"] = ""
+            _translation_state["text"] = ""
+            save_config(cfg)
+            _translation_wake.set()
+            _sync_whisper_worker(cfg)
+            broadcast_ws_threadsafe(_display_mode_payload(cfg))
+            broadcast_ws_threadsafe(_translation_status_payload(cfg))
+            logging.info(f"caption_engine toggled from tray -> {new_eng}")
+        item_engine_whisper.Click += _toggle_whisper_from_tray
+        menu.Items.Add(item_engine_whisper)
+
         item_reset = menu.Items.Add("🎯 解鎖並移至畫面中央")
         def on_reset_click(s, e):
             cfg["position_saved"] = False
@@ -1573,6 +2319,11 @@ def setup_system_tray(window, cfg, hwnd):
 
         def on_menu_opening(s, e):
             try:
+                cur_mode = _normalize_display_mode(cfg.get("display_mode"))
+                item_mode_lyrics.Checked = (cur_mode == "lyrics")
+                item_mode_orig.Checked = (cur_mode == "original")
+                item_mode_trans.Checked = (cur_mode == "translation")
+                item_engine_whisper.Checked = (_normalize_caption_engine(cfg.get("caption_engine")) == "whisper")
                 item_auto.Checked = is_autostart_enabled()
                 item_lnk.Text = "🖥️ 重新建立桌面捷徑" if desktop_shortcut_exists() else "🖥️ 建立桌面捷徑"
             except Exception:
@@ -1584,6 +2335,9 @@ def setup_system_tray(window, cfg, hwnd):
         item_exit = menu.Items.Add("❌ 結束程式")
         def on_exit_click(s, e):
             audio_state["running"] = False
+            _stop_whisper_worker()
+            _stop_auto_launched_translator()
+            _translation_wake.set()
             stop_raw_input_wheel_worker()
             try:
                 tray.Visible = False
@@ -1652,8 +2406,10 @@ def setup_liquid_window(window, cfg):
                 logging.exception("on_ui execution failed")
 
         form.Invoke(Action(on_ui))
+        _webview_ready.set()
     except Exception:
         logging.exception("form.Invoke failed in setup_liquid_window")
+        _webview_ready.set()
 
     # 注入初始設定至前端
     try:
@@ -1720,6 +2476,10 @@ def main():
 
     cfg = load_config()
     _active_cfg = cfg
+    _translation_state["mode"] = _normalize_display_mode(cfg.get("display_mode"))
+    _translation_state["engine"] = _normalize_caption_engine(cfg.get("caption_engine"))
+    _translation_state["model"] = _normalize_whisper_model(cfg.get("whisper_model"))
+    _translation_state["enabled"] = (_translation_state["mode"] != "lyrics")
     threading.Thread(target=_first_run_tasks, args=(cfg,), daemon=True).start()
     width = cfg.get("width", 640)
     height = 44
@@ -1861,11 +2621,21 @@ def main():
     wheel_thread = threading.Thread(target=raw_input_wheel_worker, args=(cfg,), daemon=True)
     wheel_thread.start()
 
+    translation_thread = threading.Thread(target=live_translation_worker, args=(cfg,), daemon=True)
+    translation_thread.start()
+
+    if _translation_state["mode"] != "lyrics" and _translation_state["engine"] == "whisper":
+        threading.Timer(0.6, lambda: _sync_whisper_worker(cfg)).start()
+
     try:
         logging.info("Starting webview message loop...")
         webview.start(gui="edgechromium", debug=False)
     finally:
         audio_state["running"] = False
+        _stop_whisper_worker()
+        _stop_auto_launched_translator()
+        _webview_ready.set()
+        _translation_wake.set()
         stop_raw_input_wheel_worker()
         try:
             if _tray_icon:

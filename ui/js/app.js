@@ -20,6 +20,7 @@ document.addEventListener('DOMContentLoaded', () => {
   const trackMarqueeText = document.getElementById('trackMarqueeText');
   const albumArt = document.getElementById('albumArt');
   const artBox = document.getElementById('artBox');
+  const contentArea = document.getElementById('contentArea');
 
   // 2. State & Configuration
   let appConfig = {
@@ -29,8 +30,15 @@ document.addEventListener('DOMContentLoaded', () => {
     audioGain: 2.2,
     silenceTimeoutSeconds: 5.0,
     audioActiveThreshold: 0.25,
-    audioConfirmMs: 300
+    audioConfirmMs: 300,
+    displayMode: 'lyrics',
+    captionEngine: 'windows',
+    whisperModel: 'small'
   };
+  const isCaptionMode = () => appConfig.displayMode !== 'lyrics';
+  let translationConnected = false;
+  let whisperLoading = false;
+  let detectedLangLabel = '';
 
   // 3. Initialize Wave Engine
   const waveEngine = new WaveEngine('waveCanvas');
@@ -98,6 +106,36 @@ document.addEventListener('DOMContentLoaded', () => {
       activeLyric.style.opacity = '1';
     });
   }
+
+  function updateDisplayedTranslation(text, isNewChunk) {
+    perfEvt += 'trans ';
+    if (!text || text.trim() === '') return;
+
+    lastDisplayedText = text;
+    isShowingLyrics = false;
+
+    lyricsStage.style.display = 'flex';
+    trackMarqueeWrapper.style.display = 'none';
+    artBox.style.display = 'none';
+    albumArt.removeAttribute('src');
+
+    if (!isNewChunk) {
+      activeLyric.textContent = text;
+      activeLyric.style.opacity = '1';
+      return;
+    }
+
+    activeLyric.style.opacity = '0';
+    requestAnimationFrame(() => {
+      activeLyric.textContent = text;
+      activeLyric.style.opacity = '1';
+    });
+  }
+
+  const captionPacer = (typeof CaptionPacer !== 'undefined') ? new CaptionPacer({
+    getMaxWidth: () => Math.max(200, ((contentArea && contentArea.clientWidth) ? contentArea.clientWidth : (appConfig.width - 48)) - 8),
+    onDisplay: (text, isNewChunk) => updateDisplayedTranslation(text, isNewChunk)
+  }) : null;
 
   // Display the active track title when no lyrics are available or during song intro
   function showTrackInfo() {
@@ -223,8 +261,8 @@ document.addEventListener('DOMContentLoaded', () => {
     const timeoutMs = Math.max(500, appConfig.silenceTimeoutSeconds * 1000);
     const elapsed = performance.now() - lastAudioActivityMs;
     if (lastAudioActivityMs && elapsed >= timeoutMs) {
-      // 只有在沒有可用且仍標記播放中的 GSMTC 曲目時才休眠；避免長前奏／極安靜樂段被誤判。
-      if (!(currentTrack.isPlaying && hasTrackMetadata())) {
+      // 只有在沒有可用且仍標記播放中的 GSMTC 曲目時才休眠；字幕模式下不鎖住休眠。
+      if (isCaptionMode() || !(currentTrack.isPlaying && hasTrackMetadata())) {
         transitionAppState('standby');
         return;
       }
@@ -245,7 +283,7 @@ document.addEventListener('DOMContentLoaded', () => {
   }
 
   function transitionAppState(nextState) {
-    if (!['standby', 'playing', 'pure_audio'].includes(nextState)) return;
+    if (!['standby', 'playing', 'pure_audio', 'translation'].includes(nextState)) return;
     if (appState === nextState) return;
     const previous = appState;
     appState = nextState;
@@ -271,10 +309,13 @@ document.addEventListener('DOMContentLoaded', () => {
         standbyClearTimer = null;
         if (appState !== 'standby') return;
         clearDisplayedContent();
+        if (captionPacer) captionPacer.reset();
         // No active media owns the capsule in standby: clear metadata and invalidate
         // pending lyric requests so a late response cannot resurrect a previous tab.
-        currentTrack = { title: '', artist: '', album: '', duration: 0, isPlaying: false, source: '' };
-        estimatedPosition = 0;
+        if (!isCaptionMode()) {
+          currentTrack = { title: '', artist: '', album: '', duration: 0, isPlaying: false, source: '' };
+          estimatedPosition = 0;
+        }
         if (lyricsEngine) lyricsEngine.reset();
         lyricsCandidates = [];
         publishLyricsStatus();
@@ -289,7 +330,11 @@ document.addEventListener('DOMContentLoaded', () => {
     if (previous === 'standby') sendHostCommand({ cmd: 'set_standby_os', standby: false });
     if (waveEngine) {
       waveEngine.setStandby(false);
-      waveEngine.setPlaying(nextState === 'pure_audio' || (nextState === 'playing' && currentTrack.isPlaying && !isHardwareSilent));
+      waveEngine.setPlaying(
+        nextState === 'pure_audio'
+        || (nextState === 'translation' && !isHardwareSilent)
+        || (nextState === 'playing' && currentTrack.isPlaying && !isHardwareSilent)
+      );
     }
     startRenderLoop();
     if (nextState === 'pure_audio') {
@@ -300,7 +345,86 @@ document.addEventListener('DOMContentLoaded', () => {
     if (previous === 'standby' && sleepTimer === null && lastAudioActivityMs) armSilenceWatchdog();
   }
 
+  function syncCaptionMeta(info) {
+    if (!info || typeof info !== 'object') return;
+    if (info.engine !== undefined) {
+      appConfig.captionEngine = info.engine === 'whisper' ? 'whisper' : 'windows';
+    }
+    if (info.model !== undefined) {
+      appConfig.whisperModel = info.model === 'medium' ? 'medium' : 'small';
+    }
+    if (info.loading !== undefined) whisperLoading = !!info.loading;
+    if (info.lang_label !== undefined) detectedLangLabel = String(info.lang_label || '');
+    if (info.connected !== undefined) translationConnected = !!info.connected;
+  }
+
+  function getCaptionWaitingText() {
+    if (appConfig.captionEngine === 'whisper') {
+      if (whisperLoading) {
+        return `本機 Whisper 載入中 (${appConfig.whisperModel})...`;
+      }
+      if (appConfig.displayMode === 'original') {
+        return '原文字幕 (Whisper 自動語言)・等待語音...';
+      }
+      return '譯文字幕 (Whisper 自動語言)・等待語音...';
+    }
+    if (appConfig.displayMode === 'original') {
+      return translationConnected
+        ? '原文字幕已開啟・等待語音...'
+        : '原文字幕模式・請開啟即時字幕 (Win+Ctrl+L) 或翻譯器';
+    }
+    return translationConnected
+      ? '譯文字幕已開啟・等待字幕...'
+      : '譯文字幕模式・請開啟 LiveCaptions Translator';
+  }
+
+  function applyDisplayMode(mode, info) {
+    const nextMode = (mode === 'original' || mode === 'translation') ? mode : 'lyrics';
+    appConfig.displayMode = nextMode;
+    capsuleRoot.classList.toggle('is-translation-mode', nextMode !== 'lyrics');
+    syncCaptionMeta(info);
+
+    if (nextMode !== 'lyrics') {
+      if (lyricsEngine) lyricsEngine.reset();
+      if (captionPacer) captionPacer.reset();
+      trackMarqueeText.textContent = '';
+      trackMarqueeText.classList.remove('is-marquee');
+      artBox.style.display = 'none';
+      albumArt.removeAttribute('src');
+      lastDisplayedText = '';
+      noteAudioActivity(performance.now());
+      transitionAppState('translation');
+      if (info && info.text && (!info.mode || info.mode === nextMode)) {
+        if (captionPacer) captionPacer.pushCaption(info.text, performance.now());
+        else updateDisplayedTranslation(info.text, true);
+      } else {
+        updateDisplayedTranslation(getCaptionWaitingText(), true);
+      }
+      return;
+    }
+
+    if (captionPacer) captionPacer.reset();
+    lastDisplayedText = '';
+    if (currentTrack.isPlaying && hasTrackMetadata()) {
+      transitionAppState('playing');
+      onTrackChanged();
+    } else if (audioActiveConfirmed) {
+      transitionAppState('pure_audio');
+      showPureAudio();
+    } else {
+      transitionAppState('standby');
+    }
+  }
+
   function resolveAudioMode() {
+    if (isCaptionMode()) {
+      const wasTranslation = appState === 'translation';
+      transitionAppState('translation');
+      if (!wasTranslation && !lastDisplayedText) {
+        updateDisplayedTranslation(getCaptionWaitingText(), true);
+      }
+      return;
+    }
     const target = currentTrack.isPlaying && hasTrackMetadata() ? 'playing' : 'pure_audio';
     const wasPlaying = appState === 'playing';
     transitionAppState(target);
@@ -378,12 +502,14 @@ document.addEventListener('DOMContentLoaded', () => {
   // Wheel adjustment is intentionally bound to the capsule surface (not a missing viewport node).
   if (capsuleRoot) {
     capsuleRoot.addEventListener('wheel', (e) => {
+      if (isCaptionMode()) return;
       if (!lyricsEngine || !lyricsEngine.lyrics.length) return;
       e.preventDefault();
       const step = e.deltaY < 0 ? 0.2 : -0.2;
       setLyricsOffset(lyricsEngine.offset + step);
     }, { passive: false });
     capsuleRoot.addEventListener('auxclick', (e) => {
+      if (isCaptionMode()) return;
       if (e.button === 1) { e.preventDefault(); setLyricsOffset(0); }
     });
   }
@@ -392,6 +518,10 @@ document.addEventListener('DOMContentLoaded', () => {
   window.updatePlaybackState = function(isPlaying) {
     const wasPlaying = currentTrack.isPlaying;
     currentTrack.isPlaying = !!isPlaying;
+    if (isCaptionMode()) {
+      if (waveEngine) waveEngine.setPlaying(appState === 'translation' && !isHardwareSilent);
+      return;
+    }
     if (currentTrack.isPlaying) {
       capsuleRoot.classList.remove('is-paused');
       if (hasTrackMetadata()) {
@@ -459,6 +589,14 @@ document.addEventListener('DOMContentLoaded', () => {
       currentLineIndex = -1;
     }
 
+    if (isCaptionMode()) {
+      if (waveEngine) {
+        waveEngine.setPlaying(appState === 'translation' && !isHardwareSilent);
+      }
+      if (isNew) publishLyricsStatus();
+      return;
+    }
+
     if (currentTrack.isPlaying && hasTrackMetadata()) {
       // GSMTC 可能因位置跳躍而週期性推送 updateTrackInfo；位置更新不應延長靜音期限。
       if (isNew || previousState !== 'playing' || !wasPlaying) noteAudioActivity(performance.now());
@@ -506,6 +644,18 @@ document.addEventListener('DOMContentLoaded', () => {
     }
 
     applyCapsuleStyle(appConfig.style, appConfig.textColor);
+    if (cfg.caption_engine !== undefined) {
+      appConfig.captionEngine = cfg.caption_engine === 'whisper' ? 'whisper' : 'windows';
+    }
+    if (cfg.whisper_model !== undefined) {
+      appConfig.whisperModel = cfg.whisper_model === 'medium' ? 'medium' : 'small';
+    }
+    const desiredMode = (cfg.display_mode === 'original' || cfg.display_mode === 'translation' || cfg.display_mode === 'lyrics')
+      ? cfg.display_mode
+      : (cfg.translation_mode ? 'translation' : 'lyrics');
+    if (desiredMode !== appConfig.displayMode) {
+      applyDisplayMode(desiredMode, { connected: translationConnected, engine: appConfig.captionEngine, model: appConfig.whisperModel });
+    }
   };
 
   // 11. Host Audio Feed + three-state detector (playing / pure_audio / standby)
@@ -542,11 +692,13 @@ document.addEventListener('DOMContentLoaded', () => {
     }
 
     if (appState !== 'standby' && lastAudioActivityMs && now - lastAudioActivityMs >= appConfig.silenceTimeoutSeconds * 1000
-        && !(currentTrack.isPlaying && hasTrackMetadata())) {
+        && (isCaptionMode() || !(currentTrack.isPlaying && hasTrackMetadata()))) {
       transitionAppState('standby');
     }
 
-    const effectivePlaying = appState === 'pure_audio' || (appState === 'playing' && currentTrack.isPlaying && !isHardwareSilent);
+    const effectivePlaying = (appState === 'translation' && !isHardwareSilent)
+      || appState === 'pure_audio'
+      || (appState === 'playing' && currentTrack.isPlaying && !isHardwareSilent);
     if (waveEngine) waveEngine.updateAudio(safeBass, safeEnergy, effectivePlaying, mid, high);
 
     const paused = !effectivePlaying;
@@ -603,10 +755,41 @@ document.addEventListener('DOMContentLoaded', () => {
             else setLyricsOffset(lyricsEngine.offset + (Number(parsed.delta) || 0));
           } else if (parsed.cmd === 'select_lyrics_candidate') {
             if (lyricsEngine && lyricsEngine.selectCandidate(parsed.index)) publishLyricsStatus();
+          } else if (parsed.cmd === 'set_display_mode') {
+            applyDisplayMode(parsed.mode, parsed);
+          } else if (parsed.cmd === 'set_translation_mode') {
+            applyDisplayMode(parsed.enabled ? 'translation' : 'lyrics', parsed);
+          } else if (parsed.cmd === 'translation_status') {
+            syncCaptionMeta(parsed);
+            const isWaitingText = !lastDisplayedText
+              || lastDisplayedText.startsWith('原文字幕')
+              || lastDisplayedText.startsWith('譯文字幕')
+              || lastDisplayedText.startsWith('即時翻譯')
+              || lastDisplayedText.startsWith('本機 Whisper');
+            if (isCaptionMode() && appState === 'translation' && isWaitingText) {
+              updateDisplayedTranslation(getCaptionWaitingText(), false);
+            }
+          } else if (parsed.cmd === 'live_translation') {
+            if (isCaptionMode() && (!parsed.mode || parsed.mode === appConfig.displayMode) && parsed.text) {
+              syncCaptionMeta(parsed);
+              translationConnected = true;
+              whisperLoading = false;
+              noteAudioActivity(performance.now());
+              transitionAppState('translation');
+              if (captionPacer) captionPacer.pushCaption(parsed.text, performance.now());
+              else updateDisplayedTranslation(parsed.text, true);
+            }
           } else if (parsed.cmd === 'wake_capsule') {
             noteAudioActivity(performance.now());
-            transitionAppState('playing');
-            showTrackInfo();
+            if (isCaptionMode()) {
+              transitionAppState('translation');
+              if (!lastDisplayedText) {
+                updateDisplayedTranslation(getCaptionWaitingText(), true);
+              }
+            } else {
+              transitionAppState('playing');
+              showTrackInfo();
+            }
           } else if (parsed.cmd === 'search_lyrics') {
             const title = String(parsed.title || '').trim();
             if (title && lyricsEngine) {
@@ -663,6 +846,7 @@ document.addEventListener('DOMContentLoaded', () => {
     if (titleChanged) {
       estimatedPosition = 0;
     }
+    if (isCaptionMode()) return;
     if (changed || appState !== 'playing') {
       noteAudioActivity(performance.now());
       transitionAppState('playing');
@@ -704,6 +888,7 @@ document.addEventListener('DOMContentLoaded', () => {
         break;
       case 'COVER':
         wnpPending.cover = val || '';
+        if (isCaptionMode()) break;
         if (currentTrack.source === 'WebNowPlaying' || currentTrack.title === wnpPending.title) {
           if (val && val.startsWith('http') && appState === 'playing' && currentTrack.isPlaying) {
             albumArt.src = val;
@@ -797,8 +982,9 @@ document.addEventListener('DOMContentLoaded', () => {
       return;
     }
 
-    // Only advance / animate synced lyrics while a valid GSMTC track is actively playing.
-    if (appState === 'playing' && currentTrack.isPlaying && !isHardwareSilent) {
+    if (isCaptionMode()) {
+      if (captionPacer) captionPacer.tick(now);
+    } else if (appState === 'playing' && currentTrack.isPlaying && !isHardwareSilent) {
       estimatedPosition += dt;
       if (currentTrack.duration > 0 && estimatedPosition > currentTrack.duration) estimatedPosition = currentTrack.duration;
       const lyrics = lyricsEngine ? lyricsEngine.lyrics : null;
@@ -834,6 +1020,13 @@ document.addEventListener('DOMContentLoaded', () => {
 
   window.wakeCapsule = function() {
     noteAudioActivity(performance.now());
+    if (isCaptionMode()) {
+      transitionAppState('translation');
+      if (!lastDisplayedText) {
+        updateDisplayedTranslation(getCaptionWaitingText(), true);
+      }
+      return;
+    }
     transitionAppState('playing');
     showTrackInfo();
   };
