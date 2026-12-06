@@ -203,7 +203,7 @@
         <h1>工作列液態玻璃歌詞器</h1>
         <p>外觀・視窗・啟動 控制中心</p>
       </div>
-      <span class="ver" id="verTag">v1.2.3</span>
+      <span class="ver" id="verTag">v1.2.0</span>
     </div>
 
     <div class="section-title"><span>風格切換</span><span class="sub">即時套用</span></div>
@@ -267,14 +267,7 @@
         <label class="lbl">字幕引擎<small>Windows 延遲最低；本機 Whisper 自動偵測多國語言</small></label>
         <div class="seg" id="captionEngineControl">
           <button type="button" class="seg-btn active" data-engine="windows" style="white-space:nowrap;">🪟 Windows 即時字幕</button>
-          <button type="button" class="seg-btn" data-engine="whisper" style="white-space:nowrap;">⚡ 本機 Whisper</button>
-        </div>
-      </div>
-      <div class="row" id="whisperModelRow" style="display:none;">
-        <label class="lbl">Whisper 模型<small>small 較快｜medium 韓日文準度高</small></label>
-        <div class="seg" id="whisperModelControl">
-          <button type="button" class="seg-btn active" data-model="small" style="white-space:nowrap;">small（極速）</button>
-          <button type="button" class="seg-btn" data-model="medium" style="white-space:nowrap;">medium（高準度）</button>
+          <button type="button" class="seg-btn" data-engine="whisper" style="white-space:nowrap;">⚡ 本機 Whisper (small)</button>
         </div>
       </div>
       <div id="windowsTranslatorRow">
@@ -408,7 +401,6 @@
   const $ = (id) => document.getElementById(id);
   const stylesGrid = $('stylesGrid'), textColorControl = $('textColorControl');
   const displayModeControl = $('displayModeControl'), captionEngineControl = $('captionEngineControl');
-  const whisperModelRow = $('whisperModelRow'), whisperModelControl = $('whisperModelControl');
   const windowsTranslatorRow = $('windowsTranslatorRow');
   const autoLaunchTranslatorSw = $('autoLaunchTranslatorSw'), translatorPathInput = $('translatorPathInput'), translatorPathSaveBtn = $('translatorPathSaveBtn');
   const toggleTranslatorWinBtn = $('toggleTranslatorWinBtn');
@@ -451,8 +443,8 @@
   function normalizeCaptionEngine(engine) {
     return engine === 'whisper' ? 'whisper' : 'windows';
   }
-  function normalizeWhisperModel(model) {
-    return model === 'medium' ? 'medium' : 'small';
+  function normalizeWhisperModel() {
+    return 'small';
   }
 
   function updateDisplayModeUI(mode, status) {
@@ -487,14 +479,6 @@
       captionEngineControl.querySelectorAll('.seg-btn').forEach(b => {
         b.classList.toggle('active', b.dataset.engine === activeEngine);
       });
-    }
-    if (whisperModelControl) {
-      whisperModelControl.querySelectorAll('.seg-btn').forEach(b => {
-        b.classList.toggle('active', b.dataset.model === activeModel);
-      });
-    }
-    if (whisperModelRow) {
-      whisperModelRow.style.display = activeEngine === 'whisper' ? '' : 'none';
     }
     if (windowsTranslatorRow) {
       windowsTranslatorRow.style.display = activeEngine === 'windows' ? '' : 'none';
@@ -745,16 +729,6 @@
       });
     });
   }
-  if (whisperModelControl) {
-    whisperModelControl.querySelectorAll('.seg-btn').forEach(btn => {
-      btn.addEventListener('click', () => {
-        const model = normalizeWhisperModel(btn.dataset.model);
-        currentConfig.whisper_model = model;
-        updateDisplayModeUI(currentConfig.display_mode, { model, loading: currentConfig.caption_engine === 'whisper' && currentConfig.display_mode !== 'lyrics' });
-        sendCmd({ cmd: 'set_whisper_model', model });
-      });
-    });
-  }
   if (autoLaunchTranslatorSw) {
     autoLaunchTranslatorSw.addEventListener('change', () => {
       currentConfig.auto_launch_translator = autoLaunchTranslatorSw.checked;
@@ -849,11 +823,37 @@
     anchorCtl.querySelectorAll('.seg-btn').forEach(b => b.classList.toggle('active', b.dataset.a === 'center'));
     sendCmd({ cmd: 'reset_position' });
   });
+  function closeSettingsWindow() {
+    try {
+      if (window.pywebview && window.pywebview.api && typeof window.pywebview.api.close_window === 'function') {
+        window.pywebview.api.close_window();
+        return;
+      }
+    } catch (e) {}
+    try { window.close(); } catch (e) {}
+  }
+
   saveCloseBtn.addEventListener('click', () => {
-    if (configLoaded) sendCmd({ cmd: 'save_settings', settings: currentConfig });
-    setTimeout(() => window.close(), 60);
+    currentConfig.whisper_model = 'small';
+    if (translatorPathInput) {
+      currentConfig.livecaptions_translator_path = translatorPathInput.value.trim();
+    }
+    const xv = parseInt(posX.value), yv = parseInt(posY.value);
+    if (Number.isFinite(xv) && Number.isFinite(yv)) {
+      currentConfig.x = xv;
+      currentConfig.y = yv;
+    }
+    if (configLoaded) {
+      sendCmd({ cmd: 'save_settings', settings: currentConfig, close_after: true });
+    } else {
+      sendCmd({ cmd: 'close_settings_window' });
+    }
+    setTimeout(closeSettingsWindow, 80);
   });
-  exitAppBtn.addEventListener('click', () => { sendCmd({ cmd: 'exit_app' }); window.close(); });
+  exitAppBtn.addEventListener('click', () => {
+    sendCmd({ cmd: 'exit_app' });
+    setTimeout(closeSettingsWindow, 80);
+  });
 
   fillSlider(widthSlider); fillSlider(gainSlider);
   connectHost();

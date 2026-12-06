@@ -122,7 +122,7 @@ UI_URL = "file:///" + local_html.replace("\\", "/")
 settings_html = os.path.join(UI_DIR, "settings.html")
 SETTINGS_URL = "file:///" + settings_html.replace("\\", "/")
 
-APP_VERSION = "1.2.3"
+APP_VERSION = "1.2.0"
 APP_NAME = "TaskbarLiquidLyrics"
 APP_DISPLAY_NAME = "工作列液態玻璃歌詞器"
 
@@ -154,7 +154,11 @@ _translator_tray_icon = None
 _translator_tray_menu = None
 _translator_tray_state = {"visible": False, "tooltip": "", "icon_path": ""}
 _app_mutex = None
+_settings_proc = None
+_settings_mutex = None
+_settings_lock = threading.Lock()
 _wheel_sink_hwnd = None
+SETTINGS_WINDOW_TITLE = "工作列液態玻璃歌詞器・外觀控制中心"
 
 user32.SetWindowRgn.argtypes = [wintypes.HWND, ctypes.c_void_p, wintypes.BOOL]
 user32.PostMessageW.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
@@ -172,6 +176,8 @@ user32.IsIconic.argtypes = [wintypes.HWND]
 user32.IsIconic.restype = wintypes.BOOL
 user32.SetForegroundWindow.argtypes = [wintypes.HWND]
 user32.SetForegroundWindow.restype = wintypes.BOOL
+user32.FindWindowW.argtypes = [wintypes.LPCWSTR, wintypes.LPCWSTR]
+user32.FindWindowW.restype = wintypes.HWND
 
 _EnumChildProc = ctypes.WINFUNCTYPE(ctypes.c_bool, wintypes.HWND, wintypes.LPARAM)
 
@@ -970,15 +976,49 @@ def push_audio_ws(bass, energy, mid=0.0, high=0.0):
         return False
     return True
 
-def open_settings_process():
-    """啟動獨立外觀設定視窗"""
+def _focus_existing_settings_window():
+    """若設定視窗已開啟，將其還原並帶至前景，回傳是否找到視窗。"""
     try:
-        if getattr(sys, "frozen", False):
-            cmd = [sys.executable, "--settings"]
-        else:
-            cmd = [sys.executable, os.path.abspath(__file__), "--settings"]
-        subprocess.Popen(cmd)
-        logging.info("Spawned settings process")
+        hwnd = user32.FindWindowW(None, SETTINGS_WINDOW_TITLE)
+        if hwnd and user32.IsWindow(hwnd):
+            user32.ShowWindow(hwnd, 9)  # SW_RESTORE
+            user32.SetForegroundWindow(hwnd)
+            return True
+    except Exception:
+        logging.debug("_focus_existing_settings_window failed", exc_info=True)
+    return False
+
+
+def _close_existing_settings_window():
+    """關閉已開啟的外觀設定視窗（不影響主膠囊與系統匣）。"""
+    try:
+        hwnd = user32.FindWindowW(None, SETTINGS_WINDOW_TITLE)
+        if hwnd and user32.IsWindow(hwnd):
+            user32.PostMessageW(hwnd, 0x0010, 0, 0)  # WM_CLOSE
+            return True
+    except Exception:
+        logging.debug("_close_existing_settings_window failed", exc_info=True)
+    return False
+
+
+def open_settings_process():
+    """啟動獨立外觀設定視窗（嚴格單一實例：已開啟時直接喚起前景）"""
+    global _settings_proc
+    if _focus_existing_settings_window():
+        logging.info("Focused existing settings window")
+        return
+    try:
+        with _settings_lock:
+            if _settings_proc is not None and _settings_proc.poll() is None:
+                _focus_existing_settings_window()
+                logging.info("Settings process already starting/running, skipped duplicate spawn")
+                return
+            if getattr(sys, "frozen", False):
+                cmd = [sys.executable, "--settings"]
+            else:
+                cmd = [sys.executable, os.path.abspath(__file__), "--settings"]
+            _settings_proc = subprocess.Popen(cmd)
+            logging.info("Spawned settings process")
     except Exception:
         logging.exception("Failed to spawn settings process")
 
@@ -1308,8 +1348,8 @@ def _normalize_caption_engine(engine):
 
 
 def _normalize_whisper_model(model):
-    m = str(model or "small").strip().lower()
-    return m if m in ("small", "medium") else "small"
+    """固定使用本機 small 模型。"""
+    return "small"
 
 
 def _translation_status_payload(cfg):
@@ -2936,6 +2976,12 @@ def wnp_server_worker(window, cfg):
                             if _main_hwnd:
                                 apply_behavior(_main_hwnd, cfg)
                                 place_window(_main_hwnd, cfg)
+                            await broadcast(json.dumps({"cmd": "config", "config": cfg}, ensure_ascii=False))
+                            await broadcast(json.dumps(_display_mode_payload(cfg), ensure_ascii=False))
+                            if data.get("close_after"):
+                                threading.Timer(0.15, _close_existing_settings_window).start()
+                        elif cmd == "close_settings_window":
+                            _close_existing_settings_window()
                         elif cmd == "exit_app":
                             audio_state["running"] = False
                             _stop_whisper_worker()
@@ -3340,16 +3386,50 @@ def setup_liquid_window(window, cfg):
         logging.exception("evaluate_js initConfig failed")
 
 def run_settings_ui():
-    """外觀設定控制中心獨立視窗"""
+    """外觀設定控制中心獨立視窗（單一實例保護＋提供 pywebview 關閉橋接）"""
+    global _settings_mutex
+    k32 = ctypes.windll.kernel32
+    _settings_mutex = k32.CreateMutexW(None, True, "Local\\TaskbarLiquidLyrics_Settings_Mutex")
+    if k32.GetLastError() == 183:  # ERROR_ALREADY_EXISTS
+        _focus_existing_settings_window()
+        logging.info("Another settings window instance is already open; focused and exiting.")
+        sys.exit(0)
+
     logging.info("Running Settings UI Window")
+    holder = {"win": None}
+
+    class _SettingsWindowApi:
+        def close_window(self):
+            win = holder.get("win")
+            if win is None:
+                return False
+
+            def _do_close():
+                try:
+                    win.destroy()
+                except Exception:
+                    try:
+                        from System import Action
+                        if getattr(win, "native", None) is not None:
+                            win.native.BeginInvoke(Action(win.native.Close))
+                    except Exception:
+                        pass
+
+            t = threading.Timer(0.04, _do_close)
+            t.daemon = True
+            t.start()
+            return True
+
     s_win = webview.create_window(
-        title="工作列液態玻璃歌詞器・外觀控制中心",
+        title=SETTINGS_WINDOW_TITLE,
         url=SETTINGS_URL,
         width=560,
         height=820,
         resizable=False,
-        on_top=True
+        on_top=True,
+        js_api=_SettingsWindowApi(),
     )
+    holder["win"] = s_win
 
     def _set_settings_icon():
         # 讓設定視窗標題列 / 工作列也顯示新圖示 (失敗無妨，維持預設)

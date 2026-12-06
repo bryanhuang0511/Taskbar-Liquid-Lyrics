@@ -92,6 +92,14 @@ assert in_close(1365, 120, rect_150, dpi_scale=1.5, measured_size=(200, 200)) is
 assert in_close(1295, 120, rect_150, dpi_scale=1.5, measured_size=(200, 200)) is False, "measured close width must stay clamped (96px max at 150% DPI)"
 print("PASS _is_point_in_close_button DPI & bounds cases")
 
+wm_start = src.index("def _normalize_whisper_model")
+wm_end = src.index("def _translation_status_payload")
+wm_ns = {}
+exec(src[wm_start:wm_end], wm_ns)
+assert wm_ns["_normalize_whisper_model"]("small") == "small"
+assert wm_ns["_normalize_whisper_model"]("medium") == "small"
+print("PASS _normalize_whisper_model small-only case")
+
 cfg_example_path = os.path.join(os.path.dirname(os.path.abspath(main_path)), "config.example.json")
 with open(cfg_example_path, encoding="utf-8") as f:
     cfg = json.load(f)

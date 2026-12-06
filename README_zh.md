@@ -2,7 +2,7 @@
 
 [English](README.md) | [中文 (繁體)](README_zh.md)
 
-Windows 11 可攜式工作列液態玻璃懸浮膠囊（`v1.2.3`），於固定 `44 px` 單行高度內整合音樂同步歌詞、即時原文字幕與即時繁中譯文顯示。採用 DWM 每像素 Alpha 透明合成、Canvas 2D 音訊響應波浪引擎、GSMTC 與 WebNowPlaying 雙模態媒體監聽、多來源歌詞查詢（含 OpenCC 簡轉臺灣正體中文）、點擊穿透下之 Win32 RawInput 滾輪微調，以及雙軌字幕引擎（Windows UI Automation 與按需啟動的本機 CUDA `faster-whisper` 串流側車）。
+Windows 11 可攜式工作列液態玻璃懸浮膠囊（`v1.2.0`），於固定 `44 px` 單行高度內整合音樂同步歌詞、即時原文字幕與即時繁中譯文顯示。採用 DWM 每像素 Alpha 透明合成、Canvas 2D 音訊響應波浪引擎、GSMTC 與 WebNowPlaying 雙模態媒體監聽、多來源歌詞查詢（含 OpenCC 簡轉臺灣正體中文）、點擊穿透下之 Win32 RawInput 滾輪微調，以及雙軌字幕引擎（Windows UI Automation 與按需啟動的本機 CUDA `faster-whisper` 串流側車）。
 
 ---
 
@@ -40,7 +40,7 @@ Windows 11 可攜式工作列液態玻璃懸浮膠囊（`v1.2.3`），於固定 
 | 字幕引擎 | 來源與語言處理 | 資源特性 |
 |---|---|---|
 | `windows` | 透過 .NET UIA 讀取 `LiveCaptions Translator`（`TranslatedCaption` / `OriginalCaption`）或 Windows 11 內建即時字幕（`CaptionsTextBlock`）；未開啟時可自動於背景啟動並隱身至工作列外，執行期間於系統匣溢位區顯示專屬圖示，點擊視窗右上角 `X` 會自動轉為最小化回背景系統匣（僅從系統匣右鍵選單可真正關閉），並於 `lyrics` / `original` 模式自動暫停翻譯（`LogOnlyButton`） | 算力與 VRAM 佔用極低；語種依 Windows 即時字幕單一設定為準 |
-| `whisper` | 按需喚起 [`whisper_worker.py`](whisper_worker.py)，透過本機 Python 3.12（`faster-whisper` `small` / `medium` CUDA `float16` 或 CPU `int8`）、Silero VAD 與語種平滑防跳自動辨識多國語言 | 僅於開啟此引擎時載入模型；切回 `lyrics` 或 `windows` 立即結束行程並釋放 VRAM |
+| `whisper` | 按需喚起 [`whisper_worker.py`](whisper_worker.py)，透過本機 Python 3.12（`faster-whisper` `small` CUDA `float16` 或 CPU `int8`）、Silero VAD 與語種平滑防跳自動辨識多國語言 | 僅於開啟此引擎時載入模型；切回 `lyrics` 或 `windows` 立即結束行程並釋放 VRAM |
 
 ---
 
@@ -85,7 +85,7 @@ Windows 11 可攜式工作列液態玻璃懸浮膠囊（`v1.2.3`），於固定 
 - `position_saved`：為 `false` 時啟動自動置中並保持可拖曳；儲存預設座標後鎖定位置並開啟點擊穿透。
 - `display_mode`：顯示模式 — `"lyrics"`、`"original"` 或 `"translation"`。
 - `caption_engine`：字幕引擎 — `"windows"` 或 `"whisper"`。
-- `whisper_model`：本機 Whisper 模型 — `"small"` 或 `"medium"`。
+- `whisper_model`：本機 Whisper 模型名稱（固定 `"small"`）。
 - `auto_launch_translator`：為 `true` 且引擎為 `"windows"` 時，若未偵測到翻譯器視窗則自動於背景啟動並最小化 `LiveCaptionsTranslator`。
 - `livecaptions_translator_path`：可選填 `LiveCaptionsTranslator*.exe` 的自訂路徑；留空則自動掃描常見使用者資料夾（`~/Videos`、`~/Downloads`、`~/Desktop`、`~/Documents`）。
 
@@ -94,7 +94,7 @@ Windows 11 可攜式工作列液態玻璃懸浮膠囊（`v1.2.3`），於固定 
 ## 安裝與使用
 
 ### Portable 免安裝版
-1. 前往 [GitHub Releases](https://github.com/bryanhuang0511/Taskbar-Liquid-Lyrics/releases) 下載 `TaskbarLiquidLyrics_v1.2.3_Portable.zip` 並解壓縮至固定資料夾。
+1. 前往 [GitHub Releases](https://github.com/bryanhuang0511/Taskbar-Liquid-Lyrics/releases) 下載 `TaskbarLiquidLyrics_v1.2.0_Portable.zip` 並解壓縮至固定資料夾。
 2. 執行 `TaskbarLiquidLyrics.exe`（或 `Launch_TaskbarLiquidLyrics.bat`）。
 3. 拖曳膠囊至理想位置後，於右鍵選單或系統匣開啟控制中心，按下「儲存預設座標」即可鎖定並開啟點擊穿透。
 4. 可於控制中心或系統匣選單手動切換 `lyrics`、`original`、`translation` 三種模式及 `windows` / `whisper` 字幕引擎。
@@ -131,7 +131,7 @@ node .\dev_tests\test_lyrics.js
 node .\dev_tests\test_caption_pacer.js
 
 # 編譯 onedir dist\ 並於 releases\ 產出潔淨 Portable ZIP
-.\build.ps1 -PackageZip -Version 1.2.1
+.\build.ps1 -PackageZip -Version 1.2.0
 .\verify_build.ps1
 ```
 
