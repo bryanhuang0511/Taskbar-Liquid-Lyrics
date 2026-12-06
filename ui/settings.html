@@ -203,7 +203,7 @@
         <h1>工作列液態玻璃歌詞器</h1>
         <p>外觀・視窗・啟動 控制中心</p>
       </div>
-      <span class="ver" id="verTag">v1.2.0</span>
+      <span class="ver" id="verTag">v1.2.1</span>
     </div>
 
     <div class="section-title"><span>風格切換</span><span class="sub">即時套用</span></div>
@@ -285,6 +285,7 @@
         <div class="row" style="gap:8px; border-top:1px solid rgba(255,255,255,0.09);">
           <input id="translatorPathInput" class="glass-input" type="text" placeholder="自動搜尋常見資料夾（留空即可，或貼上 .exe 路徑）" style="flex:1;">
           <button type="button" class="btn" id="translatorPathSaveBtn">套用路徑</button>
+          <button type="button" class="btn" id="toggleTranslatorWinBtn">🪟 顯示 / 隱藏翻譯器</button>
         </div>
       </div>
       <div class="row" style="flex-direction:column;align-items:stretch;gap:8px;">
@@ -410,6 +411,7 @@
   const whisperModelRow = $('whisperModelRow'), whisperModelControl = $('whisperModelControl');
   const windowsTranslatorRow = $('windowsTranslatorRow');
   const autoLaunchTranslatorSw = $('autoLaunchTranslatorSw'), translatorPathInput = $('translatorPathInput'), translatorPathSaveBtn = $('translatorPathSaveBtn');
+  const toggleTranslatorWinBtn = $('toggleTranslatorWinBtn');
   const translationStatusBox = $('translationStatusBox');
   const widthSlider = $('widthSlider'), widthDisplay = $('widthDisplay');
   const gainSlider = $('gainSlider'), gainDisplay = $('gainDisplay');
@@ -769,6 +771,11 @@
     if (translatorPathInput) {
       translatorPathInput.addEventListener('keydown', (e) => { if (e.key === 'Enter') saveTranslatorPath(); });
     }
+  }
+  if (toggleTranslatorWinBtn) {
+    toggleTranslatorWinBtn.addEventListener('click', () => {
+      sendCmd({ cmd: 'toggle_translator_window' });
+    });
   }
   widthSlider.addEventListener('input', (e) => {
     const v = parseInt(e.target.value); widthDisplay.textContent = `${v} px`; currentConfig.width = v; fillSlider(widthSlider);

@@ -17,10 +17,16 @@ exec(src[start:end], ns)
 extract = ns["extract_translated_caption_text"]
 
 f_start = src.index("def _find_livecaptions_translator_exe")
-f_end = src.index("def _minimize_hwnd_background")
+f_end = src.index("def _hide_window_to_background")
 fns = {"os": os, "BASE_DIR": os.path.dirname(os.path.abspath(main_path))}
 exec(src[f_start:f_end], fns)
 find_translator = fns["_find_livecaptions_translator_exe"]
+
+p_start = src.index("class TranslatorPauseTracker:")
+p_end = src.index("def extract_translated_caption_text")
+pns = {}
+exec(src[p_start:p_end], pns)
+TranslatorPauseTracker = pns["TranslatorPauseTracker"]
 
 assert extract(None) == ("", False)
 assert extract("   ") == ("", False)
@@ -41,6 +47,18 @@ with tempfile.TemporaryDirectory() as td:
     assert find_translator({"livecaptions_translator_path": ""}, search_roots=[td]) == mock_exe
     assert find_translator({"livecaptions_translator_path": ""}, search_roots=[os.path.join(td, "missing")]) is None
 print("PASS _find_livecaptions_translator_exe cases")
+
+tracker = TranslatorPauseTracker(cooldown_sec=0.8)
+assert tracker.needs_toggle(100, "", True, 10.0) is True, "fresh translator should toggle pause when entering original mode"
+tracker.mark_toggled(100, True, 10.0)
+assert tracker.needs_toggle(100, "[Paused]", True, 11.0) is False, "already paused should not toggle again"
+assert tracker.needs_toggle(100, "[Paused]", False, 11.5) is True, "switching to translation mode should resume"
+tracker.mark_toggled(100, False, 11.5)
+assert tracker.needs_toggle(100, "[Paused]", False, 13.0) is False, "awaiting_resume must prevent infinite toggle loop while silent"
+assert tracker.needs_toggle(100, "[Paused]", False, 20.0) is False, "must stay stable until real translation text arrives"
+assert tracker.needs_toggle(100, "你好世界", False, 21.0) is False
+assert tracker.needs_toggle(100, "你好世界", True, 22.0) is True, "real text cleared awaiting_resume, so switching back to original pauses cleanly"
+print("PASS TranslatorPauseTracker loop-free pause/resume cases")
 
 cfg_example_path = os.path.join(os.path.dirname(os.path.abspath(main_path)), "config.example.json")
 with open(cfg_example_path, encoding="utf-8") as f:
