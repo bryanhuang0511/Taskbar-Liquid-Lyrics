@@ -2,7 +2,7 @@
 
 [English](README.md) | [中文 (繁體)](README_zh.md)
 
-Windows 11 可攜式工作列液態玻璃懸浮膠囊（`v1.2.1`），於固定 `44 px` 單行高度內整合音樂同步歌詞、即時原文字幕與即時繁中譯文顯示。採用 DWM 每像素 Alpha 透明合成、Canvas 2D 音訊響應波浪引擎、GSMTC 與 WebNowPlaying 雙模態媒體監聽、多來源歌詞查詢（含 OpenCC 簡轉臺灣正體中文）、點擊穿透下之 Win32 RawInput 滾輪微調，以及雙軌字幕引擎（Windows UI Automation 與按需啟動的本機 CUDA `faster-whisper` 串流側車）。
+Windows 11 可攜式工作列液態玻璃懸浮膠囊（`v1.2.2`），於固定 `44 px` 單行高度內整合音樂同步歌詞、即時原文字幕與即時繁中譯文顯示。採用 DWM 每像素 Alpha 透明合成、Canvas 2D 音訊響應波浪引擎、GSMTC 與 WebNowPlaying 雙模態媒體監聽、多來源歌詞查詢（含 OpenCC 簡轉臺灣正體中文）、點擊穿透下之 Win32 RawInput 滾輪微調，以及雙軌字幕引擎（Windows UI Automation 與按需啟動的本機 CUDA `faster-whisper` 串流側車）。
 
 ---
 
@@ -39,7 +39,7 @@ Windows 11 可攜式工作列液態玻璃懸浮膠囊（`v1.2.1`），於固定 
 
 | 字幕引擎 | 來源與語言處理 | 資源特性 |
 |---|---|---|
-| `windows` | 透過 .NET UIA 讀取 `LiveCaptions Translator`（`TranslatedCaption` / `OriginalCaption`）或 Windows 11 內建即時字幕（`CaptionsTextBlock`）；未開啟時可自動在背景啟動並隱身至工作列外，於 `lyrics` / `original` 模式自動暫停翻譯（`LogOnlyButton`）、切入 `translation` 自動恢復，並可從系統匣右鍵或控制中心隨時顯示／隱藏翻譯器視窗 | 算力與 VRAM 佔用極低；語種依 Windows 即時字幕單一設定為準 |
+| `windows` | 透過 .NET UIA 讀取 `LiveCaptions Translator`（`TranslatedCaption` / `OriginalCaption`）或 Windows 11 內建即時字幕（`CaptionsTextBlock`）；未開啟時可自動於背景啟動並隱身至工作列外，執行期間於系統匣溢位區顯示專屬圖示（左鍵顯示／隱藏設定視窗、右鍵同步切換模式或徹底關閉），並於 `lyrics` / `original` 模式自動暫停翻譯（`LogOnlyButton`） | 算力與 VRAM 佔用極低；語種依 Windows 即時字幕單一設定為準 |
 | `whisper` | 按需喚起 [`whisper_worker.py`](whisper_worker.py)，透過本機 Python 3.12（`faster-whisper` `small` / `medium` CUDA `float16` 或 CPU `int8`）、Silero VAD 與語種平滑防跳自動辨識多國語言 | 僅於開啟此引擎時載入模型；切回 `lyrics` 或 `windows` 立即結束行程並釋放 VRAM |
 
 ---
@@ -94,7 +94,7 @@ Windows 11 可攜式工作列液態玻璃懸浮膠囊（`v1.2.1`），於固定 
 ## 安裝與使用
 
 ### Portable 免安裝版
-1. 前往 [GitHub Releases](https://github.com/bryanhuang0511/Taskbar-Liquid-Lyrics/releases) 下載 `TaskbarLiquidLyrics_v1.2.1_Portable.zip` 並解壓縮至固定資料夾。
+1. 前往 [GitHub Releases](https://github.com/bryanhuang0511/Taskbar-Liquid-Lyrics/releases) 下載 `TaskbarLiquidLyrics_v1.2.2_Portable.zip` 並解壓縮至固定資料夾。
 2. 執行 `TaskbarLiquidLyrics.exe`（或 `Launch_TaskbarLiquidLyrics.bat`）。
 3. 拖曳膠囊至理想位置後，於右鍵選單或系統匣開啟控制中心，按下「儲存預設座標」即可鎖定並開啟點擊穿透。
 4. 可於控制中心或系統匣選單手動切換 `lyrics`、`original`、`translation` 三種模式及 `windows` / `whisper` 字幕引擎。

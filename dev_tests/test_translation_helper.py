@@ -60,6 +60,20 @@ assert tracker.needs_toggle(100, "你好世界", False, 21.0) is False
 assert tracker.needs_toggle(100, "你好世界", True, 22.0) is True, "real text cleared awaiting_resume, so switching back to original pauses cleanly"
 print("PASS TranslatorPauseTracker loop-free pause/resume cases")
 
+tt_start = src.index("def _build_translator_tray_tooltip")
+tt_end = src.index("def _sync_translator_tray")
+tt_ns = {}
+exec(src[tt_start:tt_end], tt_ns)
+build_tip = tt_ns["_build_translator_tray_tooltip"]
+tip_trans = build_tip("translation", paused=False)
+tip_orig = build_tip("original", paused=False)
+tip_lyrics = build_tip("lyrics", paused=True)
+assert "翻譯中" in tip_trans and len(tip_trans) <= 63
+assert "暫停" in tip_orig and len(tip_orig) <= 63
+assert "暫停" in tip_lyrics and len(tip_lyrics) <= 63
+assert len(build_tip("translation", paused=True)) <= 63 and "暫停" in build_tip("translation", paused=True)
+print("PASS _build_translator_tray_tooltip cases")
+
 cfg_example_path = os.path.join(os.path.dirname(os.path.abspath(main_path)), "config.example.json")
 with open(cfg_example_path, encoding="utf-8") as f:
     cfg = json.load(f)

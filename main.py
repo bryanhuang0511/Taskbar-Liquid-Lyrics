@@ -122,7 +122,7 @@ UI_URL = "file:///" + local_html.replace("\\", "/")
 settings_html = os.path.join(UI_DIR, "settings.html")
 SETTINGS_URL = "file:///" + settings_html.replace("\\", "/")
 
-APP_VERSION = "1.2.1"
+APP_VERSION = "1.2.2"
 APP_NAME = "TaskbarLiquidLyrics"
 APP_DISPLAY_NAME = "工作列液態玻璃歌詞器"
 
@@ -150,6 +150,9 @@ _active_cfg = None
 _standby_os_hidden = False
 _latest_lyrics_status = {}
 _tray_icon = None
+_translator_tray_icon = None
+_translator_tray_menu = None
+_translator_tray_state = {"visible": False, "tooltip": "", "icon_path": ""}
 _app_mutex = None
 _wheel_sink_hwnd = None
 
@@ -1288,6 +1291,7 @@ _translator_minimized_hwnds = set()
 _translator_main_hwnd = 0
 _translator_hidden_in_bg = False
 _translator_auto_hide_until = 0.0
+_translator_restore_grace_until = 0.0
 _translator_lock = threading.Lock()
 
 
@@ -1518,7 +1522,7 @@ def _hide_window_to_background(hwnd):
 
 def _restore_window_from_background(hwnd):
     """從背景最小化還原翻譯器視窗至前景，並清掉自動隱藏計時避免跟使用者搶焦點。"""
-    global _translator_hidden_in_bg, _translator_auto_hide_until
+    global _translator_hidden_in_bg, _translator_auto_hide_until, _translator_restore_grace_until
     try:
         h = int(hwnd or 0)
         if not h or not user32.IsWindow(h):
@@ -1532,16 +1536,64 @@ def _restore_window_from_background(hwnd):
         user32.SetForegroundWindow(wintypes.HWND(h))
         _translator_hidden_in_bg = False
         _translator_auto_hide_until = 0.0
+        _translator_restore_grace_until = time.monotonic() + 2.0
         return True
     except Exception:
         logging.debug("_restore_window_from_background failed", exc_info=True)
     return False
 
 
+def _inspect_running_translator_processes():
+    """檢查目前執行中的 LiveCaptionsTranslator 行程，回傳 (pids, main_hwnd, exe_path)。"""
+    pids = []
+    main_hwnd = 0
+    exe_path = ""
+    if not _webview_ready.is_set():
+        return pids, main_hwnd, exe_path
+    try:
+        from System.Diagnostics import Process as DiagProcess
+        procs = DiagProcess.GetProcesses()
+        for p in procs:
+            try:
+                pname = str(p.ProcessName or "").lower()
+                if pname.startswith("livecaptionstranslator"):
+                    pids.append(int(p.Id))
+                    if not main_hwnd:
+                        try:
+                            mh = int(p.MainWindowHandle.ToInt64())
+                            if mh and user32.IsWindow(mh):
+                                main_hwnd = mh
+                        except Exception:
+                            pass
+                    if not exe_path:
+                        try:
+                            ep = str(p.MainModule.FileName or "")
+                            if ep and os.path.isfile(ep):
+                                exe_path = ep
+                        except Exception:
+                            pass
+            except Exception:
+                pass
+            finally:
+                try:
+                    p.Dispose()
+                except Exception:
+                    pass
+    except Exception:
+        logging.debug("_inspect_running_translator_processes failed", exc_info=True)
+    return pids, main_hwnd, exe_path
+
+
 def _toggle_translator_window_visibility(cfg):
     """於系統匣或控制中心切換顯示 / 隱藏 LiveCaptions Translator 視窗。"""
     global _translator_main_hwnd, _translator_hidden_in_bg, _translator_auto_hide_until
+    global _launched_translator_proc, _launched_translator_pid, _translator_last_launch_at
     h = int(_translator_main_hwnd or 0)
+    if not (h and user32.IsWindow(h)):
+        _, found_hwnd, _ = _inspect_running_translator_processes()
+        if found_hwnd:
+            _translator_main_hwnd = found_hwnd
+            h = found_hwnd
     if h and user32.IsWindow(h):
         if _translator_hidden_in_bg or user32.IsIconic(wintypes.HWND(h)):
             return _restore_window_from_background(h)
@@ -1552,12 +1604,13 @@ def _toggle_translator_window_visibility(cfg):
         try:
             proc = subprocess.Popen([exe_path], cwd=os.path.dirname(exe_path))
             with _translator_lock:
-                global _launched_translator_proc, _launched_translator_pid, _translator_last_launch_at
                 _launched_translator_proc = proc
                 _launched_translator_pid = int(proc.pid)
                 _translator_last_launch_at = time.monotonic()
             _translator_auto_hide_until = 0.0
             _translator_hidden_in_bg = False
+            mode = _normalize_display_mode(cfg.get("display_mode"))
+            _sync_translator_tray(visible=True, mode=mode, paused=(mode != "translation"), exe_path=exe_path)
             _translation_wake.set()
             logging.info(f"[UIA] Launched LiveCaptionsTranslator visibly for user pid={proc.pid}")
             return True
@@ -1592,6 +1645,8 @@ def _ensure_livecaptions_translator_running(cfg):
         except Exception:
             logging.exception("Failed to auto-launch LiveCaptionsTranslator")
             return False
+    mode = _normalize_display_mode(cfg.get("display_mode"))
+    _sync_translator_tray(visible=True, mode=mode, paused=(mode != "translation"), exe_path=exe_path)
     _translation_state["source"] = "正在背景啟動 LiveCaptions Translator..."
     broadcast_ws_threadsafe(_translation_status_payload(cfg))
     return True
@@ -1635,6 +1690,89 @@ def _stop_auto_launched_translator():
         _translator_main_hwnd = 0
         _translator_hidden_in_bg = False
         _pause_tracker.clear()
+        rem_pids, _, _ = _inspect_running_translator_processes()
+        if not rem_pids:
+            _sync_translator_tray(visible=False)
+
+
+def _close_all_livecaptions_translator(cfg):
+    """由專屬系統匣圖示明確關閉 LiveCaptions Translator，並切回歌詞模式避免立即自動重開。"""
+    global _launched_translator_proc, _launched_translator_pid, _translator_main_hwnd
+    global _translator_hidden_in_bg, _translator_auto_hide_until, _translator_restore_grace_until
+
+    if cfg is not None and _normalize_caption_engine(cfg.get("caption_engine")) == "windows" and _normalize_display_mode(cfg.get("display_mode")) != "lyrics":
+        _apply_display_mode(cfg, "lyrics")
+        _sync_whisper_worker(cfg)
+        _translation_state["connected"] = False
+        _translation_state["source"] = ""
+        _translation_state["text"] = ""
+        _translation_state["paused"] = False
+        broadcast_ws_threadsafe(_display_mode_payload(cfg))
+
+    with _translator_lock:
+        hwnds = list(_translator_minimized_hwnds)
+        main_h = int(_translator_main_hwnd or 0)
+        _launched_translator_proc = None
+        _launched_translator_pid = None
+        _translator_minimized_hwnds.clear()
+        _translator_auto_hide_until = 0.0
+        _translator_restore_grace_until = 0.0
+    if main_h and main_h not in hwnds:
+        hwnds.append(main_h)
+
+    for hwnd in hwnds:
+        try:
+            if hwnd and user32.IsWindow(int(hwnd)):
+                user32.PostMessageW(wintypes.HWND(int(hwnd)), 0x0010, 0, 0)  # WM_CLOSE
+        except Exception:
+            pass
+
+    if _webview_ready.is_set():
+        try:
+            from System.Diagnostics import Process as DiagProcess
+            targets = []
+            for p in DiagProcess.GetProcesses():
+                try:
+                    pname = str(p.ProcessName or "").lower()
+                    if pname.startswith("livecaptionstranslator"):
+                        try:
+                            p.CloseMainWindow()
+                        except Exception:
+                            pass
+                        targets.append(p)
+                    else:
+                        p.Dispose()
+                except Exception:
+                    try:
+                        p.Dispose()
+                    except Exception:
+                        pass
+            deadline = time.monotonic() + 1.8
+            while time.monotonic() < deadline:
+                if all(t.HasExited for t in targets):
+                    break
+                time.sleep(0.1)
+            for t in targets:
+                try:
+                    if not t.HasExited:
+                        t.Kill()
+                except Exception:
+                    pass
+                finally:
+                    try:
+                        t.Dispose()
+                    except Exception:
+                        pass
+            if targets:
+                logging.info(f"[UIA] Closed {len(targets)} LiveCaptionsTranslator instance(s) from tray")
+        except Exception:
+            logging.debug("_close_all_livecaptions_translator process cleanup error", exc_info=True)
+
+    _translator_main_hwnd = 0
+    _translator_hidden_in_bg = False
+    _pause_tracker.clear()
+    _sync_translator_tray(visible=False)
+    _translation_wake.set()
 
 
 class TranslatorPauseTracker:
@@ -1724,7 +1862,27 @@ def live_translation_worker(cfg):
     active_mode = _normalize_display_mode(cfg.get("display_mode"))
     last_sent_text = ""
     last_err_log_at = 0.0
+    last_tray_check_at = 0.0
     pending_lyrics_pause = False
+
+    def sync_tray_and_fold(has_translator, main_hwnd, cur_mode, paused_flag, exe_path=""):
+        global _translator_main_hwnd, _translator_hidden_in_bg
+        h = int(main_hwnd or _translator_main_hwnd or 0)
+        if has_translator and h and user32.IsWindow(h):
+            _translator_main_hwnd = h
+            if not _translator_hidden_in_bg and user32.IsIconic(wintypes.HWND(h)) and time.monotonic() >= _translator_restore_grace_until:
+                if _hide_window_to_background(h):
+                    _translator_minimized_hwnds.add(h)
+                    logging.info(f"[UIA] Auto-folded minimized LiveCaptions Translator hwnd={h} to tray")
+        elif not has_translator:
+            _translator_main_hwnd = 0
+            _translator_hidden_in_bg = False
+        _sync_translator_tray(
+            visible=bool(has_translator),
+            mode=cur_mode,
+            paused=bool(paused_flag),
+            exe_path=exe_path,
+        )
 
     def log_uia_warning(msg, exc=None):
         nonlocal last_err_log_at
@@ -1979,6 +2137,8 @@ def live_translation_worker(cfg):
             last_sent_text = ""
             pending_lyrics_pause = False
             _stop_auto_launched_translator()
+            t_pids, found_hwnd, found_exe = _inspect_running_translator_processes()
+            sync_tray_and_fold(bool(t_pids), found_hwnd or _translator_main_hwnd, mode, True, found_exe)
             _translation_wake.wait(timeout=1.0)
             _translation_wake.clear()
             continue
@@ -1998,6 +2158,8 @@ def live_translation_worker(cfg):
                 except Exception:
                     pass
                 pending_lyrics_pause = False
+            t_pids, found_hwnd, found_exe = _inspect_running_translator_processes()
+            sync_tray_and_fold(bool(t_pids), found_hwnd or _translator_main_hwnd, "lyrics", True, found_exe)
             if _translation_state.get("connected") or _translation_state.get("source"):
                 publish_status(False, "")
             _translation_wake.wait(timeout=1.0)
@@ -2030,6 +2192,8 @@ def live_translation_worker(cfg):
 
             if main_hwnd:
                 _translator_main_hwnd = main_hwnd
+
+            sync_tray_and_fold(has_translator, main_hwnd or _translator_main_hwnd, mode, (mode == "original"))
 
             if cached_elem is None:
                 if not has_translator and (mode == "translation" or not has_livecaptions):
@@ -2065,6 +2229,15 @@ def live_translation_worker(cfg):
             raw_name = cached_elem.Current.Name
             clean_text, is_paused = extract_translated_caption_text(raw_name, cached_is_overlay)
             _translation_state["paused"] = is_paused
+            now_poll = time.monotonic()
+            if (now_poll - last_tray_check_at) >= 0.8 or bool(_translator_tray_state.get("visible")) != bool(cached_main_pid or _translator_main_hwnd):
+                last_tray_check_at = now_poll
+                h_cur = int(_translator_main_hwnd or 0)
+                if h_cur and user32.IsWindow(h_cur):
+                    sync_tray_and_fold(True, h_cur, mode, (mode == "original") or bool(is_paused))
+                else:
+                    t_pids, found_hwnd, found_exe = _inspect_running_translator_processes()
+                    sync_tray_and_fold(bool(t_pids), found_hwnd, mode, (mode == "original") or bool(is_paused), found_exe)
             if clean_text and clean_text != last_sent_text:
                 last_sent_text = clean_text
                 _translation_state["text"] = clean_text
@@ -2085,6 +2258,8 @@ def live_translation_worker(cfg):
             cached_main_win = None
             cached_main_pid = 0
             last_sent_text = ""
+            t_pids, found_hwnd, found_exe = _inspect_running_translator_processes()
+            sync_tray_and_fold(bool(t_pids), found_hwnd, mode, (mode == "original"), found_exe)
             publish_status(False, "")
             _translation_wake.wait(timeout=0.5)
             _translation_wake.clear()
@@ -2407,12 +2582,7 @@ def wnp_server_worker(window, cfg):
                             _stop_auto_launched_translator()
                             _translation_wake.set()
                             stop_raw_input_wheel_worker()
-                            try:
-                                if _tray_icon:
-                                    _tray_icon.Visible = False
-                                    _tray_icon.Dispose()
-                            except Exception:
-                                pass
+                            _dispose_tray_icons()
                             try:
                                 window.destroy()
                             except Exception:
@@ -2457,8 +2627,78 @@ def wnp_server_worker(window, cfg):
         logging.exception("wnp_server_worker asyncio.run failed")
 
 # 4. 註冊 Windows 原生系統匣常駐圖示 (必須在 WinForms UI 執行緒執行)
+def _build_translator_tray_tooltip(mode, paused=False):
+    """組合翻譯器系統匣圖示的提示文字（WinForms 上限 63 字元）。"""
+    m = str(mode or "lyrics").strip().lower()
+    if bool(paused) or m in ("lyrics", "original"):
+        tip = "LiveCaptions Translator（背景已暫停）"
+    elif m == "translation":
+        tip = "LiveCaptions Translator（背景翻譯中）"
+    else:
+        tip = "LiveCaptions Translator（執行中）"
+    return tip[:63]
+
+
+def _sync_translator_tray(visible, mode="lyrics", paused=False, exe_path=""):
+    """依翻譯器真實存活與暫停狀態同步更新獨立系統匣圖示（安全派送至 WinForms UI 執行緒）。"""
+    vis = bool(visible)
+    tip = _build_translator_tray_tooltip(mode, paused)
+    ep = str(exe_path or "").strip()
+
+    form = _main_form
+    tray = _translator_tray_icon
+    if form is None or tray is None:
+        return
+
+    need_icon = bool(vis and ep and ep != _translator_tray_state.get("icon_path") and os.path.isfile(ep))
+    if (
+        _translator_tray_state.get("visible") == vis
+        and _translator_tray_state.get("tooltip") == tip
+        and not need_icon
+    ):
+        return
+
+    try:
+        from System import Action
+
+        def _apply_tray():
+            global _translator_tray_icon
+            t = _translator_tray_icon
+            if t is None:
+                return
+            try:
+                if need_icon:
+                    import System.Drawing as Drawing
+                    t.Icon = Drawing.Icon.ExtractAssociatedIcon(ep)
+                    _translator_tray_state["icon_path"] = ep
+            except Exception:
+                logging.debug("translator tray ExtractAssociatedIcon update failed", exc_info=True)
+            try:
+                t.Text = tip
+                t.Visible = vis
+                _translator_tray_state["visible"] = vis
+                _translator_tray_state["tooltip"] = tip
+            except Exception:
+                logging.debug("_sync_translator_tray UI update failed", exc_info=True)
+
+        form.BeginInvoke(Action(_apply_tray))
+    except Exception:
+        logging.debug("_sync_translator_tray BeginInvoke failed", exc_info=True)
+
+
+def _dispose_tray_icons():
+    """程式結束時安全隱藏並釋放所有系統匣 NotifyIcon 資源。"""
+    for icon in (_tray_icon, _translator_tray_icon):
+        try:
+            if icon:
+                icon.Visible = False
+                icon.Dispose()
+        except Exception:
+            pass
+
+
 def setup_system_tray(window, cfg, hwnd):
-    global _tray_icon
+    global _tray_icon, _translator_tray_icon, _translator_tray_menu
     try:
         import System.Windows.Forms as WinForms
         import System.Drawing as Drawing
@@ -2597,11 +2837,7 @@ def setup_system_tray(window, cfg, hwnd):
             _stop_auto_launched_translator()
             _translation_wake.set()
             stop_raw_input_wheel_worker()
-            try:
-                tray.Visible = False
-                tray.Dispose()
-            except Exception:
-                pass
+            _dispose_tray_icons()
             try:
                 window.destroy()
             except Exception:
@@ -2613,7 +2849,71 @@ def setup_system_tray(window, cfg, hwnd):
         tray.MouseClick += lambda s, e: open_settings_process() if e.Button == WinForms.MouseButtons.Left else None
 
         _tray_icon = tray
-        logging.info("System tray NotifyIcon registered successfully on UI thread")
+
+        # 專屬 LiveCaptions Translator 系統匣圖示（僅在翻譯器背景執行時顯示）
+        tr_tray = WinForms.NotifyIcon()
+        tr_icon_set = False
+        tr_exe = _find_livecaptions_translator_exe(cfg)
+        if tr_exe:
+            try:
+                tr_tray.Icon = Drawing.Icon.ExtractAssociatedIcon(tr_exe)
+                _translator_tray_state["icon_path"] = tr_exe
+                tr_icon_set = True
+            except Exception:
+                logging.debug("translator tray ExtractAssociatedIcon failed", exc_info=True)
+        if not tr_icon_set:
+            try:
+                tr_tray.Icon = Drawing.SystemIcons.Information
+            except Exception:
+                tr_tray.Icon = tray.Icon
+        tr_tray.Text = _build_translator_tray_tooltip("lyrics", paused=True)
+        tr_tray.Visible = False
+
+        tr_menu = WinForms.ContextMenuStrip()
+        item_tr_vis = WinForms.ToolStripMenuItem("🪟 顯示視窗（設定／換語言）")
+        item_tr_vis.Click += lambda s, e: threading.Thread(target=_toggle_translator_window_visibility, args=(cfg,), daemon=True).start()
+        tr_menu.Items.Add(item_tr_vis)
+
+        tr_menu.Items.Add(WinForms.ToolStripSeparator())
+
+        item_tr_lyrics = WinForms.ToolStripMenuItem("🎵 歌詞模式（暫停翻譯）")
+        item_tr_orig = WinForms.ToolStripMenuItem("📝 原文字幕（暫停翻譯）")
+        item_tr_trans = WinForms.ToolStripMenuItem("🌐 譯文字幕（恢復翻譯）")
+        for itm in (item_tr_lyrics, item_tr_orig, item_tr_trans):
+            itm.CheckOnClick = False
+            tr_menu.Items.Add(itm)
+        item_tr_lyrics.Click += lambda s, e: _set_mode_from_tray("lyrics")
+        item_tr_orig.Click += lambda s, e: _set_mode_from_tray("original")
+        item_tr_trans.Click += lambda s, e: _set_mode_from_tray("translation")
+
+        tr_menu.Items.Add(WinForms.ToolStripSeparator())
+
+        item_tr_close = WinForms.ToolStripMenuItem("❌ 關閉 LiveCaptions Translator")
+        item_tr_close.Click += lambda s, e: threading.Thread(target=_close_all_livecaptions_translator, args=(cfg,), daemon=True).start()
+        tr_menu.Items.Add(item_tr_close)
+
+        def on_tr_menu_opening(s, e):
+            try:
+                cur_mode = _normalize_display_mode(cfg.get("display_mode"))
+                item_tr_lyrics.Checked = (cur_mode == "lyrics")
+                item_tr_orig.Checked = (cur_mode == "original")
+                item_tr_trans.Checked = (cur_mode == "translation")
+                h_tr = int(_translator_main_hwnd or 0)
+                if h_tr and user32.IsWindow(h_tr):
+                    is_bg = _translator_hidden_in_bg or bool(user32.IsIconic(wintypes.HWND(h_tr)))
+                    item_tr_vis.Text = "🪟 顯示視窗（設定／換語言）" if is_bg else "🙈 最小化隱藏至背景"
+                else:
+                    item_tr_vis.Text = "🪟 顯示視窗（設定／換語言）"
+            except Exception:
+                pass
+        tr_menu.Opening += on_tr_menu_opening
+
+        tr_tray.ContextMenuStrip = tr_menu
+        tr_tray.MouseClick += lambda s, e: threading.Thread(target=_toggle_translator_window_visibility, args=(cfg,), daemon=True).start() if e.Button == WinForms.MouseButtons.Left else None
+
+        _translator_tray_icon = tr_tray
+        _translator_tray_menu = tr_menu
+        logging.info("System tray NotifyIcons registered successfully on UI thread")
     except Exception:
         logging.exception("setup_system_tray failed")
 
@@ -2895,12 +3195,7 @@ def main():
         _webview_ready.set()
         _translation_wake.set()
         stop_raw_input_wheel_worker()
-        try:
-            if _tray_icon:
-                _tray_icon.Visible = False
-                _tray_icon.Dispose()
-        except Exception:
-            pass
+        _dispose_tray_icons()
         logging.info("Application loop terminated cleanly")
 
 if __name__ == "__main__":

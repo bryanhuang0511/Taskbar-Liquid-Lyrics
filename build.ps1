@@ -1,7 +1,7 @@
 # build.ps1 - Clean onedir build & isolated Portable ZIP packager (ASCII only on purpose)
 param(
     [switch]$PackageZip,
-    [string]$Version = "1.2.1",
+    [string]$Version = "1.2.2",
     [string]$Python = ""
 )
 $ErrorActionPreference = "Stop"
