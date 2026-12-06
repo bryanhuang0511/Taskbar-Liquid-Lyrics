@@ -122,7 +122,7 @@ UI_URL = "file:///" + local_html.replace("\\", "/")
 settings_html = os.path.join(UI_DIR, "settings.html")
 SETTINGS_URL = "file:///" + settings_html.replace("\\", "/")
 
-APP_VERSION = "1.2.2"
+APP_VERSION = "1.2.3"
 APP_NAME = "TaskbarLiquidLyrics"
 APP_DISPLAY_NAME = "工作列液態玻璃歌詞器"
 
@@ -1292,6 +1292,8 @@ _translator_main_hwnd = 0
 _translator_hidden_in_bg = False
 _translator_auto_hide_until = 0.0
 _translator_restore_grace_until = 0.0
+_translator_keep_alive = False
+_translator_respawn_times = []
 _translator_lock = threading.Lock()
 
 
@@ -1514,6 +1516,7 @@ def _hide_window_to_background(hwnd):
         user32.SetWindowLongW(h, GWL_EXSTYLE, (ex | WS_EX_TOOLWINDOW) & ~WS_EX_APPWINDOW)
         user32.ShowWindow(wintypes.HWND(h), 7)  # SW_SHOWMINNOACTIVE
         _translator_hidden_in_bg = True
+        _close_interceptor.deactivate()
         return True
     except Exception:
         logging.debug("_hide_window_to_background failed", exc_info=True)
@@ -1537,6 +1540,7 @@ def _restore_window_from_background(hwnd):
         _translator_hidden_in_bg = False
         _translator_auto_hide_until = 0.0
         _translator_restore_grace_until = time.monotonic() + 2.0
+        _close_interceptor.activate(h)
         return True
     except Exception:
         logging.debug("_restore_window_from_background failed", exc_info=True)
@@ -1586,7 +1590,7 @@ def _inspect_running_translator_processes():
 
 def _toggle_translator_window_visibility(cfg):
     """於系統匣或控制中心切換顯示 / 隱藏 LiveCaptions Translator 視窗。"""
-    global _translator_main_hwnd, _translator_hidden_in_bg, _translator_auto_hide_until
+    global _translator_main_hwnd, _translator_hidden_in_bg, _translator_auto_hide_until, _translator_keep_alive
     global _launched_translator_proc, _launched_translator_pid, _translator_last_launch_at
     h = int(_translator_main_hwnd or 0)
     if not (h and user32.IsWindow(h)):
@@ -1609,6 +1613,7 @@ def _toggle_translator_window_visibility(cfg):
                 _translator_last_launch_at = time.monotonic()
             _translator_auto_hide_until = 0.0
             _translator_hidden_in_bg = False
+            _translator_keep_alive = True
             mode = _normalize_display_mode(cfg.get("display_mode"))
             _sync_translator_tray(visible=True, mode=mode, paused=(mode != "translation"), exe_path=exe_path)
             _translation_wake.set()
@@ -1619,42 +1624,94 @@ def _toggle_translator_window_visibility(cfg):
     return False
 
 
-def _ensure_livecaptions_translator_running(cfg):
+def _fast_hide_spawned_translator(pid, timeout_sec=4.0):
+    """背景啟動翻譯器後高速輪詢其主視窗 HWND 並立即最小化隱身出工作列。"""
+    global _translator_main_hwnd
+    deadline = time.monotonic() + float(timeout_sec)
+    while time.monotonic() < deadline and time.monotonic() < _translator_auto_hide_until and not _translator_hidden_in_bg:
+        if not audio_state.get("running", False):
+            return
+        try:
+            h = 0
+            if _webview_ready.is_set():
+                try:
+                    from System.Diagnostics import Process as DiagProcess
+                    p = DiagProcess.GetProcessById(int(pid))
+                    try:
+                        mh = int(p.MainWindowHandle.ToInt64())
+                        if mh and user32.IsWindow(mh):
+                            h = mh
+                    finally:
+                        p.Dispose()
+                except Exception:
+                    h = 0
+            if not h:
+                found_pids, found_hwnd, _ = _inspect_running_translator_processes()
+                if int(pid) in found_pids and found_hwnd and user32.IsWindow(found_hwnd):
+                    h = found_hwnd
+            if h and user32.IsWindow(h):
+                _translator_main_hwnd = h
+                if _hide_window_to_background(h):
+                    _translator_minimized_hwnds.add(h)
+                    logging.info(f"[UIA] Fast-hidden LiveCaptions Translator hwnd={h}")
+                return
+        except Exception:
+            pass
+        time.sleep(0.06)
+
+
+def _ensure_livecaptions_translator_running(cfg, bypass_cooldown=False):
     """若使用者未手動開啟 LiveCaptionsTranslator，依設定自動於背景啟動。"""
-    global _launched_translator_proc, _launched_translator_pid, _translator_last_launch_at, _translator_auto_hide_until, _translator_hidden_in_bg
+    global _launched_translator_proc, _launched_translator_pid, _translator_last_launch_at
+    global _translator_auto_hide_until, _translator_hidden_in_bg, _translator_keep_alive
     if not bool(cfg.get("auto_launch_translator", True)):
         return False
     with _translator_lock:
         if _launched_translator_proc is not None and _launched_translator_proc.poll() is None:
             return False
         now = time.monotonic()
-        if now - _translator_last_launch_at < 15.0:
-            return False
+        if bypass_cooldown:
+            _translator_respawn_times[:] = [t for t in _translator_respawn_times if (now - t) < 30.0]
+            if len(_translator_respawn_times) >= 3 or (now - _translator_last_launch_at) < 2.0:
+                return False
+            _translator_respawn_times.append(now)
+        else:
+            if (now - _translator_last_launch_at) < 15.0:
+                return False
         exe_path = _find_livecaptions_translator_exe(cfg)
         if not exe_path:
             return False
         _translator_last_launch_at = now
         try:
-            proc = subprocess.Popen([exe_path], cwd=os.path.dirname(exe_path))
+            si = subprocess.STARTUPINFO()
+            si.dwFlags = 0x00000001  # STARTF_USESHOWWINDOW
+            si.wShowWindow = 7       # SW_SHOWMINNOACTIVE
+            proc = subprocess.Popen([exe_path], cwd=os.path.dirname(exe_path), startupinfo=si)
             _launched_translator_proc = proc
             _launched_translator_pid = int(proc.pid)
             _translator_minimized_hwnds.clear()
             _translator_hidden_in_bg = False
-            _translator_auto_hide_until = now + 3.0
-            logging.info(f"[UIA] Auto-launched LiveCaptionsTranslator pid={proc.pid} path={exe_path}")
+            _translator_auto_hide_until = now + 4.0
+            _translator_keep_alive = True
+            logging.info(f"[UIA] Auto-launched LiveCaptionsTranslator pid={proc.pid} path={exe_path} bypass={bypass_cooldown}")
         except Exception:
             logging.exception("Failed to auto-launch LiveCaptionsTranslator")
             return False
+    threading.Thread(target=_fast_hide_spawned_translator, args=(proc.pid, 4.0), daemon=True).start()
     mode = _normalize_display_mode(cfg.get("display_mode"))
     _sync_translator_tray(visible=True, mode=mode, paused=(mode != "translation"), exe_path=exe_path)
-    _translation_state["source"] = "正在背景啟動 LiveCaptions Translator..."
-    broadcast_ws_threadsafe(_translation_status_payload(cfg))
+    if mode != "lyrics":
+        _translation_state["source"] = "正在背景啟動 LiveCaptions Translator..."
+        broadcast_ws_threadsafe(_translation_status_payload(cfg))
     return True
 
 
 def _stop_auto_launched_translator():
     """僅關閉由本程式自動背景啟動的 LiveCaptionsTranslator（不影響使用者自己開啟的實例）。"""
-    global _launched_translator_proc, _launched_translator_pid, _translator_main_hwnd, _translator_hidden_in_bg, _translator_auto_hide_until
+    global _launched_translator_proc, _launched_translator_pid, _translator_main_hwnd
+    global _translator_hidden_in_bg, _translator_auto_hide_until, _translator_keep_alive
+    _translator_keep_alive = False
+    _close_interceptor.deactivate()
     with _translator_lock:
         proc = _launched_translator_proc
         hwnds = list(_translator_minimized_hwnds)
@@ -1698,7 +1755,10 @@ def _stop_auto_launched_translator():
 def _close_all_livecaptions_translator(cfg):
     """由專屬系統匣圖示明確關閉 LiveCaptions Translator，並切回歌詞模式避免立即自動重開。"""
     global _launched_translator_proc, _launched_translator_pid, _translator_main_hwnd
-    global _translator_hidden_in_bg, _translator_auto_hide_until, _translator_restore_grace_until
+    global _translator_hidden_in_bg, _translator_auto_hide_until, _translator_restore_grace_until, _translator_keep_alive
+
+    _translator_keep_alive = False
+    _close_interceptor.deactivate()
 
     if cfg is not None and _normalize_caption_engine(cfg.get("caption_engine")) == "windows" and _normalize_display_mode(cfg.get("display_mode")) != "lyrics":
         _apply_display_mode(cfg, "lyrics")
@@ -1775,6 +1835,207 @@ def _close_all_livecaptions_translator(cfg):
     _translation_wake.set()
 
 
+def _is_point_in_close_button(x, y, rect, dpi_scale=1.0, measured_size=None):
+    """判斷螢幕座標 (x, y) 是否落在翻譯器視窗右上角關閉 (X) 按鈕範圍內。"""
+    left, top, right, bottom = [int(v) for v in rect]
+    if right <= left or bottom <= top:
+        return False
+    scale = max(0.75, float(dpi_scale or 1.0))
+    bw = int(round(46.0 * scale))
+    bh = int(round(38.0 * scale))
+    if isinstance(measured_size, (tuple, list)) and len(measured_size) == 2:
+        try:
+            mw, mh = int(measured_size[0]), int(measured_size[1])
+            if mw > 0 and mh > 0:
+                bw = max(int(round(32.0 * scale)), min(int(round(64.0 * scale)), mw))
+                bh = max(int(round(24.0 * scale)), min(int(round(48.0 * scale)), mh))
+        except Exception:
+            pass
+    return (right - bw) <= x <= right and top <= y <= (top + bh)
+
+
+class TranslatorCloseInterceptor:
+    """僅於翻譯器視窗可見時掛載 WH_MOUSE_LL，攔截右上角 X 並轉為最小化回背景系統匣。"""
+
+    def __init__(self):
+        self._lock = threading.Lock()
+        self._wake_evt = threading.Event()
+        self._shutdown_evt = threading.Event()
+        self._target_hwnd = 0
+        self._measured_size = None
+        self._swallow_up_until = 0.0
+        self._tid = 0
+        self._thread = None
+        self._proc = None
+
+    def set_measured_close_size(self, w, h):
+        try:
+            wi, hi = int(w), int(h)
+            if wi > 0 and hi > 0:
+                self._measured_size = (wi, hi)
+        except Exception:
+            pass
+
+    def _ensure_thread(self):
+        if self._thread is not None and self._thread.is_alive():
+            return
+        self._thread = threading.Thread(target=self._hook_loop, daemon=True)
+        self._thread.start()
+
+    def activate(self, hwnd):
+        h = int(hwnd or 0)
+        if not h:
+            return
+        with self._lock:
+            if self._shutdown_evt.is_set():
+                return
+            self._ensure_thread()
+            if self._target_hwnd == h and self._tid:
+                return
+            self._target_hwnd = h
+            self._wake_evt.set()
+
+    def deactivate(self):
+        with self._lock:
+            self._target_hwnd = 0
+            tid = self._tid
+        if tid:
+            try:
+                hook_u32 = ctypes.WinDLL("user32", use_last_error=True)
+                hook_u32.PostThreadMessageW.argtypes = [wintypes.DWORD, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
+                hook_u32.PostThreadMessageW.restype = wintypes.BOOL
+                hook_u32.PostThreadMessageW(tid, 0x0012, 0, 0)  # WM_QUIT
+            except Exception:
+                pass
+
+    def shutdown(self):
+        self._shutdown_evt.set()
+        self.deactivate()
+        self._wake_evt.set()
+
+    def _hook_loop(self):
+        try:
+            hook_u32 = ctypes.WinDLL("user32", use_last_error=True)
+            hook_dwm = ctypes.WinDLL("dwmapi")
+            hook_k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+
+            class MSLLHOOKSTRUCT(ctypes.Structure):
+                _fields_ = [
+                    ("pt", wintypes.POINT),
+                    ("mouseData", wintypes.DWORD),
+                    ("flags", wintypes.DWORD),
+                    ("time", wintypes.DWORD),
+                    ("dwExtraInfo", ctypes.c_size_t),
+                ]
+
+            HOOKPROC = ctypes.WINFUNCTYPE(ctypes.c_ssize_t, ctypes.c_int, wintypes.WPARAM, wintypes.LPARAM)
+            hook_u32.SetWindowsHookExW.argtypes = [ctypes.c_int, HOOKPROC, ctypes.c_void_p, wintypes.DWORD]
+            hook_u32.SetWindowsHookExW.restype = ctypes.c_void_p
+            hook_u32.UnhookWindowsHookEx.argtypes = [ctypes.c_void_p]
+            hook_u32.UnhookWindowsHookEx.restype = wintypes.BOOL
+            hook_u32.CallNextHookEx.argtypes = [ctypes.c_void_p, ctypes.c_int, wintypes.WPARAM, wintypes.LPARAM]
+            hook_u32.CallNextHookEx.restype = ctypes.c_ssize_t
+            hook_u32.GetMessageW.argtypes = [ctypes.POINTER(wintypes.MSG), wintypes.HWND, wintypes.UINT, wintypes.UINT]
+            hook_u32.GetMessageW.restype = ctypes.c_int
+            hook_u32.PeekMessageW.argtypes = [ctypes.POINTER(wintypes.MSG), wintypes.HWND, wintypes.UINT, wintypes.UINT, wintypes.UINT]
+            hook_u32.PeekMessageW.restype = wintypes.BOOL
+            hook_u32.TranslateMessage.argtypes = [ctypes.POINTER(wintypes.MSG)]
+            hook_u32.DispatchMessageW.argtypes = [ctypes.POINTER(wintypes.MSG)]
+            hook_u32.GetForegroundWindow.restype = wintypes.HWND
+            hook_u32.GetWindowRect.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.RECT)]
+            hook_u32.GetWindowRect.restype = wintypes.BOOL
+            hook_u32.GetDpiForWindow.argtypes = [wintypes.HWND]
+            hook_u32.GetDpiForWindow.restype = wintypes.UINT
+            hook_dwm.DwmGetWindowAttribute.argtypes = [wintypes.HWND, wintypes.DWORD, ctypes.c_void_p, wintypes.DWORD]
+            hook_dwm.DwmGetWindowAttribute.restype = ctypes.c_long
+            hook_k32.GetCurrentThreadId.restype = wintypes.DWORD
+            hook_k32.GetModuleHandleW.argtypes = [wintypes.LPCWSTR]
+            hook_k32.GetModuleHandleW.restype = ctypes.c_void_p
+
+            hhook_holder = [None]
+
+            def _mouse_proc(nCode, wParam, lParam):
+                try:
+                    if nCode >= 0:
+                        msg_id = int(wParam)
+                        if msg_id == 0x0202:  # WM_LBUTTONUP
+                            if time.monotonic() < self._swallow_up_until:
+                                self._swallow_up_until = 0.0
+                                return 1
+                        elif msg_id == 0x0201:  # WM_LBUTTONDOWN
+                            target = self._target_hwnd
+                            if target and not _translator_hidden_in_bg:
+                                fg = hook_u32.GetForegroundWindow()
+                                if fg and int(fg) == target:
+                                    info = ctypes.cast(lParam, ctypes.POINTER(MSLLHOOKSTRUCT)).contents
+                                    rc = wintypes.RECT()
+                                    hr = hook_dwm.DwmGetWindowAttribute(
+                                        wintypes.HWND(target), 9, ctypes.byref(rc), ctypes.sizeof(rc)
+                                    )
+                                    if hr != 0:
+                                        hook_u32.GetWindowRect(wintypes.HWND(target), ctypes.byref(rc))
+                                    dpi = hook_u32.GetDpiForWindow(wintypes.HWND(target)) or 96
+                                    if _is_point_in_close_button(
+                                        info.pt.x,
+                                        info.pt.y,
+                                        (rc.left, rc.top, rc.right, rc.bottom),
+                                        dpi / 96.0,
+                                        self._measured_size,
+                                    ):
+                                        self._swallow_up_until = time.monotonic() + 0.5
+                                        logging.info(f"[UIA] Intercepted LiveCaptions Translator close button hwnd={target} -> minimizing to tray")
+                                        threading.Thread(
+                                            target=_hide_window_to_background, args=(target,), daemon=True
+                                        ).start()
+                                        return 1
+                except Exception:
+                    pass
+                return hook_u32.CallNextHookEx(hhook_holder[0], nCode, wParam, lParam)
+
+            self._proc = HOOKPROC(_mouse_proc)
+            hmod = hook_k32.GetModuleHandleW(None)
+            msg = wintypes.MSG()
+
+            while not self._shutdown_evt.is_set():
+                self._wake_evt.wait()
+                self._wake_evt.clear()
+                if self._shutdown_evt.is_set() or not self._target_hwnd:
+                    continue
+
+                while hook_u32.PeekMessageW(ctypes.byref(msg), None, 0, 0, 1):
+                    pass
+                tid = int(hook_k32.GetCurrentThreadId())
+                with self._lock:
+                    if not self._target_hwnd or self._shutdown_evt.is_set():
+                        continue
+                    self._tid = tid
+                hhook = hook_u32.SetWindowsHookExW(14, self._proc, hmod, 0)  # WH_MOUSE_LL = 14
+                if not hhook:
+                    logging.warning(f"[UIA] SetWindowsHookExW(WH_MOUSE_LL) failed err={ctypes.get_last_error()}")
+                    with self._lock:
+                        self._tid = 0
+                    continue
+                hhook_holder[0] = hhook
+                try:
+                    if self._target_hwnd and not self._shutdown_evt.is_set():
+                        while not self._shutdown_evt.is_set() and self._target_hwnd:
+                            ret = hook_u32.GetMessageW(ctypes.byref(msg), None, 0, 0)
+                            if ret <= 0 or msg.message == 0x0012:
+                                break
+                            hook_u32.TranslateMessage(ctypes.byref(msg))
+                            hook_u32.DispatchMessageW(ctypes.byref(msg))
+                finally:
+                    with self._lock:
+                        self._tid = 0
+                    hhook_holder[0] = None
+                    hook_u32.UnhookWindowsHookEx(hhook)
+        except Exception:
+            logging.exception("TranslatorCloseInterceptor hook loop error")
+
+
+_close_interceptor = TranslatorCloseInterceptor()
+
+
 class TranslatorPauseTracker:
     """追蹤 LiveCaptions Translator 的 LogOnlyFlag 暫停狀態，避免無聲期重複切換。"""
 
@@ -1849,6 +2110,8 @@ def live_translation_worker(cfg):
     TreeScope = None
     PropertyCondition = None
     InvokePattern = None
+    SelectionItemPattern = None
+    ControlType = None
     Process = None
     NetInt32 = None
     NetIntPtr = None
@@ -1863,10 +2126,14 @@ def live_translation_worker(cfg):
     last_sent_text = ""
     last_err_log_at = 0.0
     last_tray_check_at = 0.0
+    last_nav_recover_at = 0.0
+    measured_hwnd = 0
     pending_lyrics_pause = False
 
     def sync_tray_and_fold(has_translator, main_hwnd, cur_mode, paused_flag, exe_path=""):
-        global _translator_main_hwnd, _translator_hidden_in_bg
+        global _translator_main_hwnd, _translator_hidden_in_bg, _translator_keep_alive
+        if has_translator:
+            _translator_keep_alive = True
         h = int(main_hwnd or _translator_main_hwnd or 0)
         if has_translator and h and user32.IsWindow(h):
             _translator_main_hwnd = h
@@ -1874,15 +2141,91 @@ def live_translation_worker(cfg):
                 if _hide_window_to_background(h):
                     _translator_minimized_hwnds.add(h)
                     logging.info(f"[UIA] Auto-folded minimized LiveCaptions Translator hwnd={h} to tray")
-        elif not has_translator:
-            _translator_main_hwnd = 0
-            _translator_hidden_in_bg = False
+            if _translator_hidden_in_bg or user32.IsIconic(wintypes.HWND(h)):
+                _close_interceptor.deactivate()
+            else:
+                _close_interceptor.activate(h)
+        else:
+            _close_interceptor.deactivate()
+            if not has_translator:
+                _translator_main_hwnd = 0
+                _translator_hidden_in_bg = False
         _sync_translator_tray(
             visible=bool(has_translator),
             mode=cur_mode,
             paused=bool(paused_flag),
             exe_path=exe_path,
         )
+
+    def measure_close_button(main_win, hwnd):
+        nonlocal measured_hwnd
+        if main_win is None or not hwnd or hwnd == measured_hwnd or _translator_hidden_in_bg:
+            return
+        if user32.IsIconic(wintypes.HWND(int(hwnd))):
+            return
+        try:
+            btns = main_win.FindAll(TreeScope.Descendants, PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Button))
+            if not btns:
+                return
+            for i in range(btns.Count):
+                b = btns[i]
+                try:
+                    nm = str(b.Current.Name or "").strip().lower()
+                    aid = str(b.Current.AutomationId or "").strip().lower()
+                    if nm in ("close", "關閉") or "close" in aid:
+                        br = b.Current.BoundingRectangle
+                        bw = int(round(float(br.Width)))
+                        bh = int(round(float(br.Height)))
+                        if 20 <= bw <= 80 and 18 <= bh <= 64:
+                            _close_interceptor.set_measured_close_size(bw, bh)
+                            measured_hwnd = int(hwnd)
+                            logging.info(f"[UIA] Measured translator close button size={bw}x{bh} hwnd={hwnd}")
+                            return
+                except Exception:
+                    continue
+        except Exception:
+            pass
+
+    def ensure_caption_page_active(main_win):
+        nonlocal last_nav_recover_at
+        if main_win is None or not _translator_hidden_in_bg:
+            return
+        now = time.monotonic()
+        if (now - last_nav_recover_at) < 2.0:
+            return
+        last_nav_recover_at = now
+        try:
+            items = main_win.FindAll(TreeScope.Descendants, PropertyCondition(AutomationElement.ClassNameProperty, "NavigationViewItem"))
+            if not items or items.Count == 0:
+                return
+            target_item = items[0]
+            for i in range(items.Count):
+                it = items[i]
+                try:
+                    nm = str(it.Current.Name or "").strip().lower()
+                    aid = str(it.Current.AutomationId or "").strip().lower()
+                    if nm in ("caption", "captions", "home", "字幕", "首頁") or aid in ("captionpage", "homeitem", "captionitem"):
+                        target_item = it
+                        break
+                except Exception:
+                    continue
+            try:
+                sip = target_item.GetCurrentPattern(SelectionItemPattern.Pattern)
+                if sip is not None:
+                    sip.Select()
+                    logging.info("[UIA] Switched hidden LiveCaptions Translator back to Caption page (Select)")
+                    return
+            except Exception:
+                pass
+            try:
+                ip = target_item.GetCurrentPattern(InvokePattern.Pattern)
+                if ip is not None:
+                    ip.Invoke()
+                    logging.info("[UIA] Switched hidden LiveCaptions Translator back to Caption page (Invoke)")
+            except Exception:
+                pass
+        except Exception as exc:
+            log_uia_warning("ensure_caption_page_active failed", exc)
 
     def log_uia_warning(msg, exc=None):
         nonlocal last_err_log_at
@@ -1895,7 +2238,7 @@ def live_translation_worker(cfg):
                 logging.warning(f"[UIA] {msg}")
 
     def ensure_uia():
-        nonlocal uia_ready, AutomationElement, TreeScope, PropertyCondition, InvokePattern, Process, NetInt32, NetIntPtr
+        nonlocal uia_ready, AutomationElement, TreeScope, PropertyCondition, InvokePattern, SelectionItemPattern, ControlType, Process, NetInt32, NetIntPtr
         if uia_ready:
             return True
         try:
@@ -1908,12 +2251,16 @@ def live_translation_worker(cfg):
                 TreeScope as TS,
                 PropertyCondition as PC,
                 InvokePattern as IP,
+                SelectionItemPattern as SIP,
+                ControlType as CT,
             )
             from System.Diagnostics import Process as DiagProcess
             AutomationElement = AE
             TreeScope = TS
             PropertyCondition = PC
             InvokePattern = IP
+            SelectionItemPattern = SIP
+            ControlType = CT
             Process = DiagProcess
             NetInt32 = SysInt32
             NetIntPtr = SysIntPtr
@@ -2149,17 +2496,24 @@ def live_translation_worker(cfg):
             cached_source = ""
             cached_is_overlay = False
             last_sent_text = ""
-            if pending_lyrics_pause and uia_ready:
+            if pending_lyrics_pause and (_webview_ready.is_set() and (uia_ready or ensure_uia())):
                 try:
                     t_pids, _ = list_caption_pids()
                     mw, mp, mh = find_translator_main_window(t_pids)
                     if mw is not None:
                         sync_translator_pause(mw, mp, want_paused=True)
+                        pending_lyrics_pause = False
                 except Exception:
                     pass
-                pending_lyrics_pause = False
             t_pids, found_hwnd, found_exe = _inspect_running_translator_processes()
-            sync_tray_and_fold(bool(t_pids), found_hwnd or _translator_main_hwnd, "lyrics", True, found_exe)
+            if not t_pids and _translator_keep_alive and bool(cfg.get("auto_launch_translator", True)):
+                if _ensure_livecaptions_translator_running(cfg, bypass_cooldown=True):
+                    pending_lyrics_pause = True
+                    sync_tray_and_fold(True, _translator_main_hwnd, "lyrics", True, found_exe)
+                else:
+                    sync_tray_and_fold(False, 0, "lyrics", True, found_exe)
+            else:
+                sync_tray_and_fold(bool(t_pids), found_hwnd or _translator_main_hwnd, "lyrics", True, found_exe)
             if _translation_state.get("connected") or _translation_state.get("source"):
                 publish_status(False, "")
             _translation_wake.wait(timeout=1.0)
@@ -2194,10 +2548,14 @@ def live_translation_worker(cfg):
                 _translator_main_hwnd = main_hwnd
 
             sync_tray_and_fold(has_translator, main_hwnd or _translator_main_hwnd, mode, (mode == "original"))
+            if cached_main_win is not None and (main_hwnd or _translator_main_hwnd):
+                measure_close_button(cached_main_win, main_hwnd or _translator_main_hwnd)
 
             if cached_elem is None:
-                if not has_translator and (mode == "translation" or not has_livecaptions):
-                    if _ensure_livecaptions_translator_running(cfg):
+                if has_translator and cached_main_win is not None and _translator_hidden_in_bg:
+                    ensure_caption_page_active(cached_main_win)
+                if not has_translator and (_translator_keep_alive or mode == "translation" or not has_livecaptions):
+                    if _ensure_livecaptions_translator_running(cfg, bypass_cooldown=_translator_keep_alive):
                         _translation_wake.wait(timeout=1.0)
                         _translation_wake.clear()
                         continue
@@ -2235,6 +2593,8 @@ def live_translation_worker(cfg):
                 h_cur = int(_translator_main_hwnd or 0)
                 if h_cur and user32.IsWindow(h_cur):
                     sync_tray_and_fold(True, h_cur, mode, (mode == "original") or bool(is_paused))
+                    if cached_main_win is not None:
+                        measure_close_button(cached_main_win, h_cur)
                 else:
                     t_pids, found_hwnd, found_exe = _inspect_running_translator_processes()
                     sync_tray_and_fold(bool(t_pids), found_hwnd, mode, (mode == "original") or bool(is_paused), found_exe)
@@ -2579,6 +2939,7 @@ def wnp_server_worker(window, cfg):
                         elif cmd == "exit_app":
                             audio_state["running"] = False
                             _stop_whisper_worker()
+                            _close_interceptor.shutdown()
                             _stop_auto_launched_translator()
                             _translation_wake.set()
                             stop_raw_input_wheel_worker()
@@ -2834,6 +3195,7 @@ def setup_system_tray(window, cfg, hwnd):
         def on_exit_click(s, e):
             audio_state["running"] = False
             _stop_whisper_worker()
+            _close_interceptor.shutdown()
             _stop_auto_launched_translator()
             _translation_wake.set()
             stop_raw_input_wheel_worker()
@@ -3191,6 +3553,7 @@ def main():
     finally:
         audio_state["running"] = False
         _stop_whisper_worker()
+        _close_interceptor.shutdown()
         _stop_auto_launched_translator()
         _webview_ready.set()
         _translation_wake.set()

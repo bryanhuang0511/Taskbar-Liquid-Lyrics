@@ -74,6 +74,24 @@ assert "暫停" in tip_lyrics and len(tip_lyrics) <= 63
 assert len(build_tip("translation", paused=True)) <= 63 and "暫停" in build_tip("translation", paused=True)
 print("PASS _build_translator_tray_tooltip cases")
 
+cb_start = src.index("def _is_point_in_close_button")
+cb_end = src.index("class TranslatorCloseInterceptor:")
+cb_ns = {}
+exec(src[cb_start:cb_end], cb_ns)
+in_close = cb_ns["_is_point_in_close_button"]
+rect_100 = (100, 50, 900, 450)
+assert in_close(875, 65, rect_100, dpi_scale=1.0) is True, "top-right X click should hit at 100% DPI"
+assert in_close(810, 65, rect_100, dpi_scale=1.0) is False, "minimize button to the left of X must not hit"
+assert in_close(875, 110, rect_100, dpi_scale=1.0) is False, "click below titlebar must not hit"
+assert in_close(905, 65, rect_100, dpi_scale=1.0) is False, "click outside right window edge must not hit"
+assert in_close(875, 45, rect_100, dpi_scale=1.0) is False, "click above top edge must not hit"
+rect_150 = (200, 100, 1400, 700)
+assert in_close(1355, 130, rect_150, dpi_scale=1.5) is True, "top-right X click should hit at 150% DPI"
+assert in_close(1310, 130, rect_150, dpi_scale=1.5) is False, "left of X at 150% DPI must not hit"
+assert in_close(1365, 120, rect_150, dpi_scale=1.5, measured_size=(200, 200)) is True
+assert in_close(1295, 120, rect_150, dpi_scale=1.5, measured_size=(200, 200)) is False, "measured close width must stay clamped (96px max at 150% DPI)"
+print("PASS _is_point_in_close_button DPI & bounds cases")
+
 cfg_example_path = os.path.join(os.path.dirname(os.path.abspath(main_path)), "config.example.json")
 with open(cfg_example_path, encoding="utf-8") as f:
     cfg = json.load(f)
