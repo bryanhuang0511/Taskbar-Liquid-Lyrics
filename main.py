@@ -122,7 +122,7 @@ UI_URL = "file:///" + local_html.replace("\\", "/")
 settings_html = os.path.join(UI_DIR, "settings.html")
 SETTINGS_URL = "file:///" + settings_html.replace("\\", "/")
 
-APP_VERSION = "1.2.1"
+APP_VERSION = "1.2.2"
 APP_NAME = "TaskbarLiquidLyrics"
 APP_DISPLAY_NAME = "工作列液態玻璃歌詞器"
 
@@ -3483,65 +3483,49 @@ def setup_system_tray(window, cfg, hwnd):
     except Exception:
         logging.exception("setup_system_tray failed")
 
-# 5. 視窗特性注入（使用 form.Invoke 徹底解決跨執行緒 InvalidOperationException）
+# 5. 視窗特性注入（必須在 WinForms STA 執行緒的 before_show 同步執行，嚴禁於背景執行緒搶先存取 Handle）
 def setup_liquid_window(window, cfg):
     global _main_hwnd, _main_form
-    hwnd = None
-    form = None
-    for _ in range(80):
+    try:
+        form = window.native
+        if form is None:
+            logging.error("Failed to acquire window native form")
+            _webview_ready.set()
+            return
+        hwnd = form.Handle.ToInt64()
+        _main_hwnd = hwnd
+        _main_form = form
+
         try:
-            if window.native and getattr(window.native, "Handle", None):
-                hwnd = window.native.Handle.ToInt64()
-                form = window.native
-                break
+            from Microsoft.Win32 import SystemEvents
+            SystemEvents.UserPreferenceChanged -= form.on_system_theme_changed
         except Exception:
             pass
-        time.sleep(0.06)
 
-    if not hwnd or not form:
-        logging.error("Failed to acquire window native handle")
-        return
+        ex = user32.GetWindowLongW(hwnd, -20)
+        user32.SetWindowLongW(hwnd, -20, (ex | 0x80) & ~0x40000)
 
-    _main_hwnd = hwnd
-    _main_form = form
+        # 1+2. 去背：預設走「每像素 Alpha」；舊 Region 路線只在 ALPHA_MODE == "region" 時使用
+        if ALPHA_MODE == "dwm":
+            make_per_pixel_alpha(form, hwnd, "on_ui", cfg.get("extend_frame", True))
+        else:
+            dwmapi.DwmSetWindowAttribute(hwnd, 2, ctypes.byref(ctypes.c_int(1)), 4)   # NCRENDERING DISABLED
+            dwmapi.DwmSetWindowAttribute(hwnd, 33, ctypes.byref(ctypes.c_int(1)), 4)  # DONOTROUND
+            apply_capsule_region(hwnd)
 
-    try:
-        from System import Action
+        # 3. 套用視窗行為 (ToolWindow / Topmost / Click-through，載入完成前暫緩 WS_EX_LAYERED) 與螢幕定位
+        apply_window_size(hwnd, cfg, form=form)
+        apply_behavior(hwnd, cfg, allow_click_through=False)
+        place_window(hwnd, cfg)
 
-        def on_ui():
-            try:
-                # 1+2. 去背：預設走「每像素 Alpha」；舊 Region 路線只在 ALPHA_MODE == "region" 時使用
-                if ALPHA_MODE == "dwm":
-                    make_per_pixel_alpha(form, hwnd, "on_ui", cfg.get("extend_frame", True))
-                else:
-                    dwmapi.DwmSetWindowAttribute(hwnd, 2, ctypes.byref(ctypes.c_int(1)), 4)   # NCRENDERING DISABLED
-                    dwmapi.DwmSetWindowAttribute(hwnd, 33, ctypes.byref(ctypes.c_int(1)), 4)  # DONOTROUND
-                    apply_capsule_region(hwnd)
-
-                # 3. 套用視窗行為 (ToolWindow / Topmost / Click-through，載入完成前暫緩 WS_EX_LAYERED) 與螢幕定位
-                apply_window_size(hwnd, cfg, form=form)
-                apply_behavior(hwnd, cfg, allow_click_through=False)
-                place_window(hwnd, cfg)
-
-                # 4. 建立系統匣 NotifyIcon
-                setup_system_tray(window, cfg, hwnd)
-                logging.info("UI thread actions executed successfully")
-            except Exception:
-                logging.exception("on_ui execution failed")
-
-        form.Invoke(Action(on_ui))
-        _webview_ready.set()
+        # 4. 建立系統匣 NotifyIcon（已位於 WinForms STA UI 執行緒）
+        setup_system_tray(window, cfg, hwnd)
+        logging.info(f"[before_show] hwnd={hwnd} exstyle={user32.GetWindowLongW(hwnd, -20):#x}")
+        logging.info("UI thread actions executed successfully")
     except Exception:
-        logging.exception("form.Invoke failed in setup_liquid_window")
+        logging.exception("setup_liquid_window execution failed")
+    finally:
         _webview_ready.set()
-
-    # 注入初始設定至前端
-    try:
-        cfg_json = json.dumps(cfg)
-        window.evaluate_js(f"if (window.initConfig) window.initConfig({cfg_json});")
-        logging.info("Injected initial config to DOM")
-    except Exception:
-        logging.exception("evaluate_js initConfig failed")
 
 def run_settings_ui():
     """外觀設定控制中心獨立視窗（單一實例保護＋提供 pywebview 關閉橋接）"""
@@ -3602,7 +3586,7 @@ def run_settings_ui():
                     form.Icon = Drawing.Icon(ICON_PATH, 32, 32)
                 except Exception:
                     logging.exception("settings window icon failed")
-            form.Invoke(Action(_do))
+            form.BeginInvoke(Action(_do))
         except Exception:
             logging.exception("set settings icon failed")
 
@@ -3684,39 +3668,24 @@ def main():
         easy_drag=True
     )
 
+    _workers_started = [False]
+
+    def _start_background_workers():
+        if _workers_started[0]:
+            return
+        _workers_started[0] = True
+        threading.Thread(target=audio_capture_worker, args=(window,), daemon=True).start()
+        threading.Thread(target=media_worker, args=(window,), daemon=True).start()
+        threading.Thread(target=wnp_server_worker, args=(window, cfg), daemon=True).start()
+        threading.Thread(target=raw_input_wheel_worker, args=(cfg,), daemon=True).start()
+        threading.Thread(target=live_translation_worker, args=(cfg,), daemon=True).start()
+        if _translation_state["mode"] != "lyrics" and _translation_state["engine"] == "whisper":
+            threading.Timer(0.6, lambda: _sync_whisper_worker(cfg)).start()
+
     def on_before_show():
-        """在 pywebview 首次 browser.Show() 之前同步設定 ToolWindow 與 DWM 屬性（絕不碰 ShowInTaskbar 以免重建 Handle）。"""
-        global _main_hwnd, _main_form
-        try:
-            form = window.native
-            if form is None:
-                return
-            hwnd = form.Handle.ToInt64()
-            _main_hwnd = hwnd
-            _main_form = form
-            try:
-                from Microsoft.Win32 import SystemEvents
-                SystemEvents.UserPreferenceChanged -= form.on_system_theme_changed
-            except Exception:
-                pass
-            ex = user32.GetWindowLongW(hwnd, -20)
-            user32.SetWindowLongW(hwnd, -20, (ex | 0x80) & ~0x40000)
-            if ALPHA_MODE == "dwm":
-                import System.Drawing as D
-                form.BackColor = D.Color.Black
-                rgn = gdi32.CreateRectRgn(0, 0, -1, -1)
-                bb = DWM_BLURBEHIND(0x1 | 0x2, True, rgn, False)
-                dwmapi.DwmEnableBlurBehindWindow(hwnd, ctypes.byref(bb))
-                gdi32.DeleteObject(rgn)
-                if cfg.get("extend_frame", True):
-                    m = MARGINS(-1, -1, -1, -1)
-                    dwmapi.DwmExtendFrameIntoClientArea(hwnd, ctypes.byref(m))
-                dwmapi.DwmSetWindowAttribute(hwnd, 34, ctypes.byref(ctypes.c_uint(0xFFFFFFFE)), 4)
-                dwmapi.DwmSetWindowAttribute(hwnd, 38, ctypes.byref(ctypes.c_int(1)), 4)
-                dwmapi.DwmSetWindowAttribute(hwnd, 33, ctypes.byref(ctypes.c_int(1)), 4)
-            logging.info(f"[before_show] hwnd={hwnd} exstyle={user32.GetWindowLongW(hwnd, -20):#x}")
-        except Exception:
-            logging.exception("on_before_show failed")
+        """在 pywebview 首次 browser.Show() 之前於 WinForms STA 執行緒完成所有視窗與系統匣初始化。"""
+        setup_liquid_window(window, cfg)
+        _start_background_workers()
 
     window.events.before_show += on_before_show
 
@@ -3764,9 +3733,11 @@ def main():
     def on_loaded():
         global _webview_loaded
         _webview_loaded = True
+        _start_background_workers()
         try:
             cfg_json = json.dumps(cfg)
             window.evaluate_js(f"if (window.initConfig) window.initConfig({cfg_json});")
+            logging.info("Injected initial config to DOM")
             if "--autostart" not in sys.argv:
                 window.evaluate_js("if (window.wakeCapsule) window.wakeCapsule();")
             else:
@@ -3822,7 +3793,7 @@ def main():
                         place_window(hwnd, cfg)
                     dump_window_state(hwnd, tag)
 
-                form.Invoke(Action(_on_ui_reapply))
+                form.BeginInvoke(Action(_on_ui_reapply))
             except Exception:
                 logging.exception("reapply region failed")
         for delay in (0.2, 0.8, 2.0, 4.0):
@@ -3860,28 +3831,6 @@ def main():
         wt0.start()
 
     window.events.loaded += on_loaded
-
-    # 啟動背景 Worker 執行緒
-    audio_thread = threading.Thread(target=audio_capture_worker, args=(window,), daemon=True)
-    audio_thread.start()
-
-    media_thread = threading.Thread(target=media_worker, args=(window,), daemon=True)
-    media_thread.start()
-
-    wnp_thread = threading.Thread(target=wnp_server_worker, args=(window, cfg), daemon=True)
-    wnp_thread.start()
-
-    setup_thread = threading.Thread(target=setup_liquid_window, args=(window, cfg), daemon=True)
-    setup_thread.start()
-
-    wheel_thread = threading.Thread(target=raw_input_wheel_worker, args=(cfg,), daemon=True)
-    wheel_thread.start()
-
-    translation_thread = threading.Thread(target=live_translation_worker, args=(cfg,), daemon=True)
-    translation_thread.start()
-
-    if _translation_state["mode"] != "lyrics" and _translation_state["engine"] == "whisper":
-        threading.Timer(0.6, lambda: _sync_whisper_worker(cfg)).start()
 
     try:
         logging.info("Starting webview message loop...")

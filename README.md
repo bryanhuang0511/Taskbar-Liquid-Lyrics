@@ -2,7 +2,7 @@
 
 [English](README.md) | [中文 (繁體)](README_zh.md)
 
-A portable Windows 11 floating taskbar capsule (`v1.2.1`) supporting synced music lyrics, real-time original speech captions, and live translated captions within a fixed 44 px single-line layout. Uses DWM per-pixel alpha compositing, a Canvas 2D audio-reactive wave renderer, dual-mode GSMTC and WebNowPlaying media tracking, multi-source lyrics retrieval with OpenCC Taiwan Traditional Chinese conversion, Win32 RawInput wheel timeline adjustment while click-through is enabled, and dual caption engines (Windows UI Automation and an on-demand local CUDA `faster-whisper` streaming sidecar).
+A portable Windows 11 floating taskbar capsule (`v1.2.2`) supporting synced music lyrics, real-time original speech captions, and live translated captions within a fixed 44 px single-line layout. Uses DWM per-pixel alpha compositing, a Canvas 2D audio-reactive wave renderer, dual-mode GSMTC and WebNowPlaying media tracking, multi-source lyrics retrieval with OpenCC Taiwan Traditional Chinese conversion, Win32 RawInput wheel timeline adjustment while click-through is enabled, and dual caption engines (Windows UI Automation and an on-demand local CUDA `faster-whisper` streaming sidecar).
 
 ---
 
@@ -94,7 +94,7 @@ Runtime configuration is read from and saved to `config.json` alongside the exec
 ## Installation and Usage
 
 ### Portable Release
-1. Download `TaskbarLiquidLyrics_v1.2.1_Portable.zip` from [GitHub Releases](https://github.com/bryanhuang0511/Taskbar-Liquid-Lyrics/releases) and extract to a fixed folder.
+1. Download `TaskbarLiquidLyrics_v1.2.2_Portable.zip` from [GitHub Releases](https://github.com/bryanhuang0511/Taskbar-Liquid-Lyrics/releases) and extract to a fixed folder.
 2. Run `TaskbarLiquidLyrics.exe` (or `Launch_TaskbarLiquidLyrics.bat`).
 3. Drag the capsule to the desired taskbar/screen position, open Settings (right-click capsule or click the tray icon), and save default coordinates to enable lock and click-through.
 4. Use the Settings panel or tray menu to switch between `lyrics`, `original`, and `translation` modes and select `windows` or `whisper` as the caption engine.
@@ -132,7 +132,7 @@ node .\dev_tests\test_lyrics.js
 node .\dev_tests\test_caption_pacer.js
 
 # Build onedir dist\ and privacy-clean Portable ZIP in releases\
-.\build.ps1 -PackageZip -Version 1.2.1
+.\build.ps1 -PackageZip -Version 1.2.2
 .\verify_build.ps1
 ```
 

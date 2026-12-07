@@ -2,6 +2,12 @@
 
 本文件記錄 **Taskbar Liquid Lyrics（工作列液態玻璃歌詞器）** 的正式版本發行與架構基準。
 
+## [v1.2.2] - 2026-12-07
+
+### 問題修復與穩定性強化
+- **根除啟動瞬間跨執行緒 `Handle` 搶跑死鎖**：移除於 `webview.start()` 前啟動的 `setup_thread`（背景輪詢 `window.native.Handle`），改於 WinForms STA 主執行緒的 `window.events.before_show` 同步完成 `setup_liquid_window`（視窗樣式、DWM 每像素透明與系統匣建立）後再啟動背景工作執行緒，避免視窗卡死與本機 WebSocket (`8974`) 無法握手。
+- **全面消除同步 `form.Invoke` 阻塞**：將 `reapply` 與設定視窗圖示套用改為非阻塞 `BeginInvoke`，避免背景執行緒與 UI 訊息迴圈互等。
+
 ## [v1.2.1] - 2026-12-07
 
 ### 問題修復與穩定性強化
