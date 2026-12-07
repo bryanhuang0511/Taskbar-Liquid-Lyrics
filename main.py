@@ -122,7 +122,7 @@ UI_URL = "file:///" + local_html.replace("\\", "/")
 settings_html = os.path.join(UI_DIR, "settings.html")
 SETTINGS_URL = "file:///" + settings_html.replace("\\", "/")
 
-APP_VERSION = "1.2.0"
+APP_VERSION = "1.2.1"
 APP_NAME = "TaskbarLiquidLyrics"
 APP_DISPLAY_NAME = "工作列液態玻璃歌詞器"
 
@@ -148,6 +148,8 @@ _main_hwnd = None
 _main_form = None
 _active_cfg = None
 _standby_os_hidden = False
+_webview_loaded = False
+_last_applied_dpi = 0
 _latest_lyrics_status = {}
 _tray_icon = None
 _translator_tray_icon = None
@@ -178,6 +180,10 @@ user32.SetForegroundWindow.argtypes = [wintypes.HWND]
 user32.SetForegroundWindow.restype = wintypes.BOOL
 user32.FindWindowW.argtypes = [wintypes.LPCWSTR, wintypes.LPCWSTR]
 user32.FindWindowW.restype = wintypes.HWND
+user32.IsWindowVisible.argtypes = [wintypes.HWND]
+user32.IsWindowVisible.restype = wintypes.BOOL
+user32.IsWindow.argtypes = [wintypes.HWND]
+user32.IsWindow.restype = wintypes.BOOL
 
 _EnumChildProc = ctypes.WINFUNCTYPE(ctypes.c_bool, wintypes.HWND, wintypes.LPARAM)
 
@@ -237,18 +243,66 @@ class DWM_BLURBEHIND(ctypes.Structure):
 dwmapi.DwmEnableBlurBehindWindow.argtypes = [wintypes.HWND, ctypes.POINTER(DWM_BLURBEHIND)]
 dwmapi.DwmExtendFrameIntoClientArea.argtypes = [wintypes.HWND, ctypes.POINTER(MARGINS)]
 dwmapi.DwmSetWindowAttribute.argtypes = [wintypes.HWND, wintypes.DWORD, ctypes.c_void_p, wintypes.DWORD]
+dwmapi.DwmIsCompositionEnabled.argtypes = [ctypes.POINTER(wintypes.BOOL)]
+dwmapi.DwmIsCompositionEnabled.restype = ctypes.c_long
+dwmapi.DwmGetWindowAttribute.argtypes = [wintypes.HWND, wintypes.DWORD, ctypes.c_void_p, wintypes.DWORD]
+dwmapi.DwmGetWindowAttribute.restype = ctypes.c_long
+
+
+def _get_d3d_child_size(hwnd):
+    """回傳 WebView2 底下 Intermediate D3D Window 的實體像素寬高 (w, h)，找不到則回傳 None。"""
+    found = [None]
+    try:
+        def _child(h, lparam):
+            buf = ctypes.create_unicode_buffer(128)
+            user32.GetClassNameW(h, buf, 128)
+            if buf.value == "Intermediate D3D Window":
+                r = wintypes.RECT()
+                user32.GetWindowRect(h, ctypes.byref(r))
+                found[0] = (r.right - r.left, r.bottom - r.top)
+                return False
+            return True
+        user32.EnumChildWindows(hwnd, _EnumChildProc(_child), 0)
+    except Exception:
+        logging.debug("_get_d3d_child_size failed", exc_info=True)
+    return found[0]
+
+
+def _d3d_size_mismatched(d3d_size, expected_w, expected_h, tol=2):
+    """檢查 Intermediate D3D Window 是否偏離預期視窗大小（容許 ±tol px）。"""
+    if d3d_size is None:
+        return False
+    return (
+        abs(int(d3d_size[0]) - int(expected_w)) > tol
+        or abs(int(d3d_size[1]) - int(expected_h)) > tol
+    )
+
+
+def _is_color_transparent(color):
+    """判斷 .NET Color 是否為完全透明（Alpha == 0，相容 Transparent 與 FromArgb(0,0,0,0)）。"""
+    return bool(getattr(color, "A", 255) == 0)
+
 
 def make_per_pixel_alpha(form, hwnd, tag="", extend_frame=True, quiet=False):
     """必須在 UI 執行緒呼叫 (放進 form.Invoke)。"""
     try:
         import System.Drawing as D
-        form.TransparencyKey = D.Color.Empty          # 拿掉色鍵 (pywebview transparent=True 會設)
-        form.BackColor = D.Color.Black                # 黑 = alpha 0
+        if form.TransparencyKey != D.Color.Empty:
+            form.TransparencyKey = D.Color.Empty          # 拿掉色鍵 (pywebview transparent=True 會設)
+        if form.BackColor.ToArgb() != D.Color.Black.ToArgb():
+            form.BackColor = D.Color.Black                # 黑 = alpha 0
+        transparent_black = D.Color.FromArgb(0, 0, 0, 0)
         ctrls = []
         for c in form.Controls:
             ctrls.append(c.GetType().Name)
-            if hasattr(c, "DefaultBackgroundColor"):
-                c.DefaultBackgroundColor = D.Color.Transparent
+            if hasattr(c, "DefaultBackgroundColor") and not _is_color_transparent(c.DefaultBackgroundColor):
+                c.DefaultBackgroundColor = transparent_black
+            try:
+                for sub in c.Controls:
+                    if hasattr(sub, "DefaultBackgroundColor") and not _is_color_transparent(sub.DefaultBackgroundColor):
+                        sub.DefaultBackgroundColor = transparent_black
+            except Exception:
+                pass
         hr = {}
         rgn = gdi32.CreateRectRgn(0, 0, -1, -1)       # winit 的做法：空模糊區域，只為啟用 alpha 合成
         bb = DWM_BLURBEHIND(0x1 | 0x2, True, rgn, False)   # DWM_BB_ENABLE | DWM_BB_BLURREGION
@@ -263,6 +317,7 @@ def make_per_pixel_alpha(form, hwnd, tag="", extend_frame=True, quiet=False):
         hr["border_none"] = dwmapi.DwmSetWindowAttribute(hwnd, 34, ctypes.byref(ctypes.c_uint(0xFFFFFFFE)), 4)  # DWMWA_BORDER_COLOR = NONE
         hr["backdrop_none"] = dwmapi.DwmSetWindowAttribute(hwnd, 38, ctypes.byref(ctypes.c_int(1)), 4)  # DWMSBT_NONE
         hr["corner_donotround"] = dwmapi.DwmSetWindowAttribute(hwnd, 33, ctypes.byref(ctypes.c_int(1)), 4)
+        user32.SetWindowPos(hwnd, 0, 0, 0, 0, 0, 0x0001 | 0x0002 | 0x0004 | 0x0010 | 0x0020)  # NOSIZE | NOMOVE | NOZORDER | NOACTIVATE | FRAMECHANGED
         ex = user32.GetWindowLongW(hwnd, -20)
         log_fn = logging.debug if quiet else logging.info
         log_fn(f"[alpha {tag}] HRESULT={hr} controls={ctrls} "
@@ -271,7 +326,8 @@ def make_per_pixel_alpha(form, hwnd, tag="", extend_frame=True, quiet=False):
     except Exception:
         logging.exception("make_per_pixel_alpha failed")
 
-def reapply_transparency(hwnd=None, form=None, tag="watchdog", extend_frame=True):
+
+def reapply_transparency(hwnd=None, form=None, tag="watchdog", extend_frame=True, allow_click_through=None):
     """Reassert DWM + WebView2 transparent backgrounds on the WinForms UI thread."""
     hwnd = hwnd or _main_hwnd
     form = form or _main_form
@@ -279,33 +335,63 @@ def reapply_transparency(hwnd=None, form=None, tag="watchdog", extend_frame=True
         return False
     try:
         import System.Drawing as D
-        drifted = (form.TransparencyKey != D.Color.Empty) or (form.BackColor != D.Color.Black)
-        form.TransparencyKey = D.Color.Empty
-        form.BackColor = D.Color.Black
+        cfg = _active_cfg if _active_cfg is not None else load_config()
+        allow_ct = _webview_loaded if allow_click_through is None else bool(allow_click_through)
+        transparent_black = D.Color.FromArgb(0, 0, 0, 0)
+
+        drifted = (
+            (form.TransparencyKey != D.Color.Empty)
+            or (form.BackColor.ToArgb() != D.Color.Black.ToArgb())
+        )
+        if form.TransparencyKey != D.Color.Empty:
+            form.TransparencyKey = D.Color.Empty
+        if form.BackColor.ToArgb() != D.Color.Black.ToArgb():
+            form.BackColor = D.Color.Black
+
         controls = []
         for child in form.Controls:
             controls.append(child)
-            if hasattr(child, "DefaultBackgroundColor"):
-                if child.DefaultBackgroundColor != D.Color.Transparent:
-                    drifted = True
-                child.DefaultBackgroundColor = D.Color.Transparent
+            if hasattr(child, "DefaultBackgroundColor") and not _is_color_transparent(child.DefaultBackgroundColor):
+                drifted = True
+                child.DefaultBackgroundColor = transparent_black
         # Reapply to nested WebView2 controls as well.
         for parent in controls:
             try:
                 for child in parent.Controls:
-                    if hasattr(child, "DefaultBackgroundColor"):
-                        if child.DefaultBackgroundColor != D.Color.Transparent:
-                            drifted = True
-                        child.DefaultBackgroundColor = D.Color.Transparent
+                    if hasattr(child, "DefaultBackgroundColor") and not _is_color_transparent(child.DefaultBackgroundColor):
+                        drifted = True
+                        child.DefaultBackgroundColor = transparent_black
             except Exception:
                 pass
-        # Re-assert behavior first or check if layered flag drifted, so diagnostic reflects final state.
+
+        # Detect DWMWA_SYSTEMBACKDROP_TYPE drift (e.g. Windows/pywebview theme change resetting Mica).
+        backdrop = ctypes.c_int(0)
+        if dwmapi.DwmGetWindowAttribute(hwnd, 38, ctypes.byref(backdrop), 4) == 0 and backdrop.value != 1:
+            drifted = True
+
+        # Detect taskbar style drift (WS_EX_APPWINDOW present or WS_EX_TOOLWINDOW missing).
+        exstyle = user32.GetWindowLongW(hwnd, -20)
+        if (exstyle & 0x40000) or not (exstyle & 0x80):
+            drifted = True
+
+        # Detect WebView2 Intermediate D3D Window size mismatch.
+        s = dpi_scale(hwnd)
+        expected_w = int(round((int(cfg.get("width", 640)) + 2 * PAD) * s))
+        expected_h = int(round((CAPSULE_H + 2 * PAD) * s))
+        d3d_size = _get_d3d_child_size(hwnd)
+        d3d_mismatch = _d3d_size_mismatched(d3d_size, expected_w, expected_h)
+        if d3d_mismatch:
+            drifted = True
+            logging.warning(f"[alpha {tag}] Intermediate D3D Window size mismatch: got={d3d_size} expected={(expected_w, expected_h)}")
+
         make_per_pixel_alpha(form, hwnd, tag, extend_frame, quiet=(tag == "periodic-watchdog" and not drifted))
-        # Setting TransparencyKey on WinForms can reset WS_EX_TOPMOST; re-assert behavior.
         try:
-            apply_behavior(hwnd, _active_cfg if _active_cfg is not None else load_config())
+            apply_behavior(hwnd, cfg, allow_click_through=allow_ct)
         except Exception:
             pass
+        if d3d_mismatch:
+            apply_window_size(hwnd, cfg, form=form, force_nudge=True)
+            place_window(hwnd, cfg)
         return True
     except Exception:
         logging.exception("reapply_transparency failed (%s)", tag)
@@ -381,19 +467,40 @@ def dpi_scale(hwnd):
     except Exception:
         return 1.0
 
-def apply_window_size(hwnd, cfg):
-    """用「整數實體像素」直接設定視窗大小 (CSS 尺寸 x DPI 縮放)，繞過 pywebview 的縮放。
+def apply_window_size(hwnd, cfg, form=None, force_nudge=False):
+    """用「整數實體像素」直接設定視窗大小 (CSS 尺寸 x DPI 縮放)，並同步 WinForms/WebView2 佈局。
     視窗 = 膠囊 + 四周各 PAD 的透明邊，膠囊邊緣的抗鋸齒像素就不會被視窗邊界裁掉。"""
-    global _placing
+    global _placing, _last_applied_dpi
     try:
-        s = dpi_scale(hwnd)
+        dpi_val = user32.GetDpiForWindow(hwnd)
+        s = dpi_val / 96.0 if dpi_val else 1.0
         cw = int(cfg.get("width", 640)) + 2 * PAD
         ch = CAPSULE_H + 2 * PAD
         pw, ph = int(round(cw * s)), int(round(ch * s))
         _placing = True
-        user32.SetWindowPos(hwnd, 0, 0, 0, pw, ph, 0x0002 | 0x0004 | 0x0010)  # NOMOVE | NOZORDER | NOACTIVATE
+        if form is not None and not getattr(form, "InvokeRequired", False):
+            try:
+                import System.Drawing as D
+                if force_nudge:
+                    form.Size = D.Size(pw + 1, ph)
+                    user32.SetWindowPos(hwnd, 0, 0, 0, pw + 1, ph, 0x0002 | 0x0004 | 0x0010)
+                if form.Size.Width != pw or form.Size.Height != ph:
+                    form.Size = D.Size(pw, ph)
+                for c in form.Controls:
+                    try:
+                        if c.Width != pw or c.Height != ph:
+                            c.Bounds = D.Rectangle(0, 0, pw, ph)
+                    except Exception:
+                        pass
+                form.PerformLayout()
+            except Exception:
+                logging.debug("apply_window_size form layout sync failed", exc_info=True)
+        elif force_nudge:
+            user32.SetWindowPos(hwnd, 0, 0, 0, pw + 1, ph, 0x0002 | 0x0004 | 0x0010)
+        user32.SetWindowPos(hwnd, 0, 0, 0, pw, ph, 0x0002 | 0x0004 | 0x0010 | 0x0020)  # NOMOVE | NOZORDER | NOACTIVATE | FRAMECHANGED
+        _last_applied_dpi = int(dpi_val or 0)
         _placing = False
-        logging.info(f"apply_window_size: css={cw}x{ch} dpi_scale={s:.3f} -> phys={pw}x{ph}")
+        logging.info(f"apply_window_size: css={cw}x{ch} dpi_scale={s:.3f} -> phys={pw}x{ph}" + (" (nudge)" if force_nudge else ""))
     except Exception:
         _placing = False
         logging.exception("apply_window_size failed")
@@ -440,7 +547,7 @@ def place_window(hwnd, cfg):
         _placing = False
         logging.exception("place_window failed")
 
-def apply_behavior(hwnd, cfg):
+def apply_behavior(hwnd, cfg, allow_click_through=True):
     try:
         GWL_EXSTYLE = -20
         WS_EX_TOOLWINDOW = 0x80
@@ -449,26 +556,86 @@ def apply_behavior(hwnd, cfg):
         WS_EX_LAYERED = 0x80000
 
         ex = user32.GetWindowLongW(hwnd, GWL_EXSTYLE)
-        ex = (ex | WS_EX_TOOLWINDOW) & ~WS_EX_APPWINDOW
+        taskbar_drifted = bool((ex & WS_EX_APPWINDOW) or not (ex & WS_EX_TOOLWINDOW))
+        was_visible = bool(user32.IsWindowVisible(hwnd))
 
-        if cfg.get("click_through"):
-            ex |= (WS_EX_TRANSPARENT | WS_EX_LAYERED)
+        new_ex = (ex | WS_EX_TOOLWINDOW) & ~WS_EX_APPWINDOW
+        if allow_click_through and cfg.get("click_through"):
+            new_ex |= (WS_EX_TRANSPARENT | WS_EX_LAYERED)
         else:
-            ex &= ~WS_EX_TRANSPARENT
+            new_ex &= ~WS_EX_TRANSPARENT
+            if not allow_click_through:
+                new_ex &= ~WS_EX_LAYERED
 
-        user32.SetWindowLongW(hwnd, GWL_EXSTYLE, ex)
-        # 只有「啟用點擊穿透」時才需要 LAYERED + alpha=255。
-        # 其餘情況絕不呼叫 SetLayeredWindowAttributes，避免覆寫掉任何既有的色鍵設定。
-        if cfg.get("click_through"):
+        # Windows Shell ignores GWL_EXSTYLE taskbar changes on already-visible windows.
+        if taskbar_drifted and was_visible:
+            user32.ShowWindow(hwnd, 0)  # SW_HIDE
+
+        user32.SetWindowLongW(hwnd, GWL_EXSTYLE, new_ex)
+        # 只有「啟用點擊穿透」且 WebView2 已就緒時才需要 LAYERED + alpha=255。
+        if allow_click_through and cfg.get("click_through"):
             user32.SetLayeredWindowAttributes(hwnd, 0, 255, 2)  # LWA_ALPHA
 
         HWND_TOPMOST = ctypes.c_void_p(-1)
         HWND_NOTOPMOST = ctypes.c_void_p(-2)
         z_order = HWND_TOPMOST if cfg.get("topmost", True) else HWND_NOTOPMOST
-        user32.SetWindowPos(hwnd, z_order, 0, 0, 0, 0, 0x0002 | 0x0001 | 0x0010 | 0x0040)
-        logging.debug(f"apply_behavior: topmost={cfg.get('topmost')}, click_through={cfg.get('click_through')}")
+        # Do NOT pass SWP_SHOWWINDOW (0x0040) so hidden/initializing windows stay hidden.
+        user32.SetWindowPos(hwnd, z_order, 0, 0, 0, 0, 0x0002 | 0x0001 | 0x0010 | 0x0020)
+
+        if taskbar_drifted and was_visible and not _standby_os_hidden:
+            user32.ShowWindow(hwnd, 4)  # SW_SHOWNOACTIVATE
+
+        logging.debug(f"apply_behavior: topmost={cfg.get('topmost')}, click_through={cfg.get('click_through')}, allow_ct={allow_click_through}")
     except Exception:
         logging.exception("apply_behavior failed")
+
+
+def _apply_standby_os_on_ui(want_hidden, cfg, tag="standby"):
+    """於 WinForms UI 執行緒切換主視窗顯示/隱藏（絕不改動 Opacity，避免 WinForms 重設工作列樣式）。"""
+    global _standby_os_hidden
+    hwnd = _main_hwnd
+    form = _main_form
+    if not hwnd or form is None:
+        return
+    try:
+        want_hidden = bool(want_hidden)
+        _standby_os_hidden = want_hidden
+        if want_hidden:
+            ex = user32.GetWindowLongW(hwnd, -20)
+            new_ex = (ex | 0x80) & ~0x40000
+            user32.ShowWindow(hwnd, 0)  # SW_HIDE
+            if new_ex != ex:
+                user32.SetWindowLongW(hwnd, -20, new_ex)
+                user32.SetWindowPos(hwnd, 0, 0, 0, 0, 0, 0x0001 | 0x0002 | 0x0004 | 0x0010 | 0x0020)
+        else:
+            reapply_transparency(hwnd, form, tag, cfg.get("extend_frame", True), allow_click_through=_webview_loaded)
+            apply_window_size(hwnd, cfg, form=form)
+            place_window(hwnd, cfg)
+            user32.ShowWindow(hwnd, 4)  # SW_SHOWNOACTIVATE
+            apply_behavior(hwnd, cfg, allow_click_through=_webview_loaded)
+
+            def _check_d3d():
+                try:
+                    if _standby_os_hidden or not _main_hwnd or _main_form is None:
+                        return
+                    from System import Action
+                    def _on_ui_check():
+                        if _standby_os_hidden or not _main_hwnd:
+                            return
+                        s = dpi_scale(_main_hwnd)
+                        ew = int(round((int(cfg.get("width", 640)) + 2 * PAD) * s))
+                        eh = int(round((CAPSULE_H + 2 * PAD) * s))
+                        if _d3d_size_mismatched(_get_d3d_child_size(_main_hwnd), ew, eh):
+                            apply_window_size(_main_hwnd, cfg, form=_main_form, force_nudge=True)
+                            place_window(_main_hwnd, cfg)
+                    _main_form.BeginInvoke(Action(_on_ui_check))
+                except Exception:
+                    pass
+            t = threading.Timer(0.25, _check_d3d)
+            t.daemon = True
+            t.start()
+    except Exception:
+        logging.exception("_apply_standby_os_on_ui failed (%s)", tag)
 
 # ---------------------------------------------------------------------------
 # v1.1.1 系統整合：開機自動啟動 (HKCU\...\Run) 與桌面捷徑 (.lnk)
@@ -2707,21 +2874,12 @@ def wnp_server_worker(window, cfg):
                                 }))
                                 logging.info("whisper sidecar registered")
                         elif cmd == "set_standby_os":
-                            # Avoid SetLayeredWindowAttributes here: it can conflict with
-                            # the per-pixel alpha path. WinForms opacity is applied on UI thread.
+                            # Hide/show via Win32 ShowWindow on UI thread; never mutate Form.Opacity
+                            # (WinForms UpdateStyles resets WS_EX_TOOLWINDOW and recreates the taskbar icon).
                             want_hidden = bool(data.get("standby"))
                             if _main_form is not None and want_hidden != _standby_os_hidden:
                                 from System import Action
-                                def _set_form_opacity():
-                                    global _standby_os_hidden
-                                    try:
-                                        _main_form.Opacity = 0.0 if want_hidden else 1.0
-                                        _standby_os_hidden = want_hidden
-                                        if not want_hidden:
-                                            reapply_transparency(_main_hwnd, _main_form, "standby-wake", cfg.get("extend_frame", True))
-                                    except Exception:
-                                        logging.exception("set_standby_os failed")
-                                _main_form.BeginInvoke(Action(_set_form_opacity))
+                                _main_form.BeginInvoke(Action(lambda w=want_hidden: _apply_standby_os_on_ui(w, cfg, "standby-wake" if not w else "standby-hide")))
                         elif cmd == "lyrics_status":
                             # Keep the latest status so a settings window opened mid-song
                             # can render the current source/offset without waiting for another track event.
@@ -2755,15 +2913,7 @@ def wnp_server_worker(window, cfg):
                             if websocket not in display_sockets:
                                 if _main_form is not None:
                                     from System import Action
-                                    def _wake_for_settings():
-                                        global _standby_os_hidden
-                                        try:
-                                            _main_form.Opacity = 1.0
-                                            _standby_os_hidden = False
-                                            reapply_transparency(_main_hwnd, _main_form, "settings-wake", cfg.get("extend_frame", True))
-                                        except Exception:
-                                            pass
-                                    _main_form.BeginInvoke(Action(_wake_for_settings))
+                                    _main_form.BeginInvoke(Action(lambda: _apply_standby_os_on_ui(False, cfg, "settings-wake")))
                                 await broadcast(json.dumps({"cmd": "wake_capsule"}))
                         elif cmd == "get_translation_status":
                             await websocket.send(json.dumps(_translation_status_payload(cfg), ensure_ascii=False))
@@ -2956,8 +3106,12 @@ def wnp_server_worker(window, cfg):
                             cfg["locked"] = False
                             cfg["click_through"] = False
                             if _main_hwnd:
-                                apply_behavior(_main_hwnd, cfg)
+                                apply_behavior(_main_hwnd, cfg, allow_click_through=_webview_loaded)
                                 place_window(_main_hwnd, cfg)
+                            if _standby_os_hidden and _main_form is not None:
+                                from System import Action
+                                _main_form.BeginInvoke(Action(lambda: _apply_standby_os_on_ui(False, cfg, "reset-wake")))
+                                await broadcast(json.dumps({"cmd": "wake_capsule"}))
                             save_config(cfg)
                             await broadcast(json.dumps({"cmd": "config", "config": cfg}))
                         elif cmd == "save_settings":
@@ -3184,8 +3338,12 @@ def setup_system_tray(window, cfg, hwnd):
             cfg["locked"] = False
             cfg["click_through"] = False
             if _main_hwnd:
-                apply_behavior(_main_hwnd, cfg)
+                apply_behavior(_main_hwnd, cfg, allow_click_through=_webview_loaded)
                 place_window(_main_hwnd, cfg)
+            if _standby_os_hidden and _main_form is not None:
+                from System import Action
+                _main_form.BeginInvoke(Action(lambda: _apply_standby_os_on_ui(False, cfg, "reset-wake")))
+                broadcast_ws_threadsafe({"cmd": "wake_capsule"})
             save_config(cfg)
             broadcast_ws_threadsafe({"cmd": "config", "config": cfg})
         item_reset.Click += on_reset_click
@@ -3360,9 +3518,9 @@ def setup_liquid_window(window, cfg):
                     dwmapi.DwmSetWindowAttribute(hwnd, 33, ctypes.byref(ctypes.c_int(1)), 4)  # DONOTROUND
                     apply_capsule_region(hwnd)
 
-                # 3. 套用視窗行為 (ToolWindow / Topmost / Click-through) 與螢幕定位
-                apply_window_size(hwnd, cfg)
-                apply_behavior(hwnd, cfg)
+                # 3. 套用視窗行為 (ToolWindow / Topmost / Click-through，載入完成前暫緩 WS_EX_LAYERED) 與螢幕定位
+                apply_window_size(hwnd, cfg, form=form)
+                apply_behavior(hwnd, cfg, allow_click_through=False)
                 place_window(hwnd, cfg)
 
                 # 4. 建立系統匣 NotifyIcon
@@ -3465,14 +3623,39 @@ def _first_run_tasks(cfg):
         logging.exception("first-run tasks failed")
 
 
+def _wait_for_desktop_ready(min_wait=3.0, max_wait=12.0):
+    """開機自啟時等待 Windows 桌面工作列與 DWM 合成器就緒，避免搶在 Shell 前建立透明視窗。"""
+    t0 = time.monotonic()
+    time.sleep(min_wait)
+    shell_ready = False
+    dwm_ready = False
+    while (time.monotonic() - t0) < max_wait:
+        try:
+            shell_hwnd = user32.FindWindowW("Shell_TrayWnd", None)
+            shell_ready = bool(shell_hwnd and user32.IsWindow(shell_hwnd))
+        except Exception:
+            shell_ready = False
+        try:
+            comp_enabled = wintypes.BOOL(0)
+            hr = dwmapi.DwmIsCompositionEnabled(ctypes.byref(comp_enabled))
+            dwm_ready = (hr == 0 and bool(comp_enabled.value))
+        except Exception:
+            dwm_ready = True
+        if shell_ready and dwm_ready:
+            break
+        time.sleep(0.5)
+    elapsed = time.monotonic() - t0
+    logging.info(f"[autostart] desktop readiness wait={elapsed:.2f}s shell_ready={shell_ready} dwm_ready={dwm_ready}")
+
+
 def main():
     global _active_cfg
     ensure_single_instance()
 
     if "--autostart" in sys.argv:
-        # 登入當下 Explorer / 音訊服務可能還在起來；稍等一下比搶跑穩 (後端也有重試機制)
-        logging.info("Started by Windows logon (--autostart), waiting 3s for shell/audio services")
-        time.sleep(3.0)
+        # 登入當下 Explorer / DWM / 音訊服務可能還在起來；等待 Shell_TrayWnd 與 DWM 就緒
+        logging.info("Started by Windows logon (--autostart), waiting for shell/DWM/audio services")
+        _wait_for_desktop_ready(min_wait=3.0, max_wait=12.0)
 
     cfg = load_config()
     _active_cfg = cfg
@@ -3501,6 +3684,42 @@ def main():
         easy_drag=True
     )
 
+    def on_before_show():
+        """在 pywebview 首次 browser.Show() 之前同步設定 ToolWindow 與 DWM 屬性（絕不碰 ShowInTaskbar 以免重建 Handle）。"""
+        global _main_hwnd, _main_form
+        try:
+            form = window.native
+            if form is None:
+                return
+            hwnd = form.Handle.ToInt64()
+            _main_hwnd = hwnd
+            _main_form = form
+            try:
+                from Microsoft.Win32 import SystemEvents
+                SystemEvents.UserPreferenceChanged -= form.on_system_theme_changed
+            except Exception:
+                pass
+            ex = user32.GetWindowLongW(hwnd, -20)
+            user32.SetWindowLongW(hwnd, -20, (ex | 0x80) & ~0x40000)
+            if ALPHA_MODE == "dwm":
+                import System.Drawing as D
+                form.BackColor = D.Color.Black
+                rgn = gdi32.CreateRectRgn(0, 0, -1, -1)
+                bb = DWM_BLURBEHIND(0x1 | 0x2, True, rgn, False)
+                dwmapi.DwmEnableBlurBehindWindow(hwnd, ctypes.byref(bb))
+                gdi32.DeleteObject(rgn)
+                if cfg.get("extend_frame", True):
+                    m = MARGINS(-1, -1, -1, -1)
+                    dwmapi.DwmExtendFrameIntoClientArea(hwnd, ctypes.byref(m))
+                dwmapi.DwmSetWindowAttribute(hwnd, 34, ctypes.byref(ctypes.c_uint(0xFFFFFFFE)), 4)
+                dwmapi.DwmSetWindowAttribute(hwnd, 38, ctypes.byref(ctypes.c_int(1)), 4)
+                dwmapi.DwmSetWindowAttribute(hwnd, 33, ctypes.byref(ctypes.c_int(1)), 4)
+            logging.info(f"[before_show] hwnd={hwnd} exstyle={user32.GetWindowLongW(hwnd, -20):#x}")
+        except Exception:
+            logging.exception("on_before_show failed")
+
+    window.events.before_show += on_before_show
+
     _last_dpi = [0]
 
     def on_moved(x, y):
@@ -3509,7 +3728,7 @@ def main():
         d = user32.GetDpiForWindow(_main_hwnd)
         if d and d != _last_dpi[0]:
             if _last_dpi[0]:
-                apply_window_size(_main_hwnd, cfg)   # 換到不同縮放的螢幕
+                apply_window_size(_main_hwnd, cfg, form=_main_form)   # 換到不同縮放的螢幕
             _last_dpi[0] = d
         if cfg.get("locked"):
             place_window(_main_hwnd, cfg)  # 鎖定狀態：被拖動就彈回原位
@@ -3543,11 +3762,15 @@ def main():
     window.events.resized += on_resized
 
     def on_loaded():
+        global _webview_loaded
+        _webview_loaded = True
         try:
             cfg_json = json.dumps(cfg)
             window.evaluate_js(f"if (window.initConfig) window.initConfig({cfg_json});")
             if "--autostart" not in sys.argv:
                 window.evaluate_js("if (window.wakeCapsule) window.wakeCapsule();")
+            else:
+                window.evaluate_js("requestAnimationFrame(() => {});")
         except Exception:
             logging.exception("on_loaded evaluate_js error")
         if cfg.get("edge_test"):
@@ -3559,22 +3782,47 @@ def main():
         if cfg.get("click_through"):
             logging.warning("click_through is ON: the capsule ignores mouse clicks. Use the tray icon menu to toggle it.")
 
-        # WebView2 的子視窗是非同步建立的：頁面載入後多次重套 Region，並把狀態寫進 log
+        # WebView2 的子視窗是非同步建立的：頁面載入後在 UI 執行緒多次檢查透明度與 D3D 子視窗尺寸
         def reapply(tag):
             try:
-                hwnd = window.native.Handle.ToInt64()
-                global _main_hwnd
-                if hwnd != _main_hwnd:
-                    logging.warning(f"HWND changed! old={_main_hwnd} new={hwnd} (視窗 handle 被重建)")
-                    _main_hwnd = hwnd
-                    apply_behavior(hwnd, cfg)
-                if ALPHA_MODE == "dwm":
-                    from System import Action
-                    window.native.Invoke(Action(lambda: reapply_transparency(hwnd, window.native, tag, cfg.get("extend_frame", True))))
-                else:
-                    apply_capsule_region(hwnd)
-                apply_window_size(hwnd, cfg)
-                dump_window_state(hwnd, tag)
+                form = window.native
+                if form is None:
+                    return
+                from System import Action
+
+                def _on_ui_reapply():
+                    global _main_hwnd, _main_form
+                    hwnd = form.Handle.ToInt64()
+                    if hwnd != _main_hwnd:
+                        logging.warning(f"HWND changed! old={_main_hwnd} new={hwnd} (視窗 handle 被重建)")
+                        _main_hwnd = hwnd
+                        _main_form = form
+                        apply_behavior(hwnd, cfg, allow_click_through=True)
+                    if _standby_os_hidden:
+                        ex = user32.GetWindowLongW(hwnd, -20)
+                        if (ex & 0x40000) or not (ex & 0x80):
+                            user32.SetWindowLongW(hwnd, -20, (ex | 0x80) & ~0x40000)
+                        return
+                    if ALPHA_MODE == "dwm":
+                        reapply_transparency(hwnd, form, tag, cfg.get("extend_frame", True), allow_click_through=True)
+                    else:
+                        apply_capsule_region(hwnd)
+                    s = dpi_scale(hwnd)
+                    ew = int(round((int(cfg.get("width", 640)) + 2 * PAD) * s))
+                    eh = int(round((CAPSULE_H + 2 * PAD) * s))
+                    rc = wintypes.RECT()
+                    user32.GetWindowRect(hwnd, ctypes.byref(rc))
+                    cur_w, cur_h = rc.right - rc.left, rc.bottom - rc.top
+                    d3d_sz = _get_d3d_child_size(hwnd)
+                    if _d3d_size_mismatched(d3d_sz, ew, eh):
+                        apply_window_size(hwnd, cfg, form=form, force_nudge=True)
+                        place_window(hwnd, cfg)
+                    elif cur_w != ew or cur_h != eh:
+                        apply_window_size(hwnd, cfg, form=form)
+                        place_window(hwnd, cfg)
+                    dump_window_state(hwnd, tag)
+
+                form.Invoke(Action(_on_ui_reapply))
             except Exception:
                 logging.exception("reapply region failed")
         for delay in (0.2, 0.8, 2.0, 4.0):
@@ -3582,17 +3830,25 @@ def main():
             t.daemon = True
             t.start()
 
-        # Low-frequency recovery for WebView2/DWM surface recreation. Keep all
-        # WinForms/WebView2 mutations on the UI thread; skip while OS-hidden.
+        # Low-frequency recovery for WebView2/DWM surface recreation and DPI monitor changes.
         def transparency_watchdog():
             if not audio_state.get("running", False):
                 return
             try:
                 if not _standby_os_hidden and _main_hwnd and user32.IsWindow(_main_hwnd):
                     from System import Action
-                    window.native.BeginInvoke(Action(lambda: reapply_transparency(
-                        _main_hwnd, window.native, "periodic-watchdog", cfg.get("extend_frame", True)
-                    )))
+                    def _on_ui_watchdog():
+                        if _standby_os_hidden or not _main_hwnd or not user32.IsWindow(_main_hwnd):
+                            return
+                        cur_dpi = int(user32.GetDpiForWindow(_main_hwnd) or 0)
+                        if cur_dpi and _last_applied_dpi and cur_dpi != _last_applied_dpi:
+                            logging.info(f"[watchdog] DPI changed {_last_applied_dpi} -> {cur_dpi}, resizing")
+                            apply_window_size(_main_hwnd, cfg, form=window.native, force_nudge=True)
+                            place_window(_main_hwnd, cfg)
+                        reapply_transparency(
+                            _main_hwnd, window.native, "periodic-watchdog", cfg.get("extend_frame", True), allow_click_through=True
+                        )
+                    window.native.BeginInvoke(Action(_on_ui_watchdog))
             except Exception:
                 logging.exception("transparency watchdog dispatch failed")
             if audio_state.get("running", False):

@@ -2,6 +2,13 @@
 
 本文件記錄 **Taskbar Liquid Lyrics（工作列液態玻璃歌詞器）** 的正式版本發行與架構基準。
 
+## [v1.2.1] - 2026-12-07
+
+### 問題修復與穩定性強化
+- **修正工作列圖示殘留與無法最小化**：透過 `window.events.before_show` 在視窗首次顯示前同步設定 `WS_EX_TOOLWINDOW` 並清除 `WS_EX_APPWINDOW`（避免重建視窗 Handle 造成 WebView2 `E_ABORT`）；於 `apply_behavior` 偵測樣式漂移時以 `SW_HIDE` → 重設樣式與 `SWP_FRAMECHANGED` → `SW_SHOWNOACTIVATE` 讓 Windows Shell 正確移除工作列按鈕；待機隱藏與喚醒改用純 Win32 `ShowWindow`（`_apply_standby_os_on_ui`），不再改動 WinForms `Form.Opacity`。
+- **修正開機自動啟動（`--autostart`）偶發不透明黑底**：登入自啟新增桌面工作列與 DWM 合成器就緒等待（`_wait_for_desktop_ready`），解綁 `pywebview` 系統主題變更事件避免重設 Mica 背景，載入完成前暫緩 `WS_EX_LAYERED` 與禁用 `SWP_SHOWWINDOW`；新增 `Intermediate D3D Window` 尺寸比對與 `force_nudge` 自動修復、修正透明色 Alpha 判定（`Alpha == 0`）、以及前端連線後待機狀態同步隱藏。
+- **補齊視窗行為自動化測試**：新增 `dev_tests/test_window_behavior.py` 覆蓋工作列樣式修復、點擊穿透延後套用、透明色判定與 D3D 子視窗尺寸偏移檢查。
+
 ## [v1.2.0] - 2026-12-06
 
 ### 新增功能與架構升級

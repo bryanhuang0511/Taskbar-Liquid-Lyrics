@@ -70,6 +70,7 @@ document.addEventListener('DOMContentLoaded', () => {
   let renderLoopRunning = false;
   let renderRafId = null;
   let sleepTimerDue = 0;
+  let initialStandbySyncTimer = null;
 
   let perfEvt = '';
   let perfDts = [], perfRender = [], lastPerfNow = performance.now(), perfLastReport = lastPerfNow;
@@ -285,6 +286,10 @@ document.addEventListener('DOMContentLoaded', () => {
   function transitionAppState(nextState) {
     if (!['standby', 'playing', 'pure_audio', 'translation'].includes(nextState)) return;
     if (appState === nextState) return;
+    if (initialStandbySyncTimer !== null) {
+      clearTimeout(initialStandbySyncTimer);
+      initialStandbySyncTimer = null;
+    }
     const previous = appState;
     appState = nextState;
     capsuleRoot.classList.toggle('is-standby', nextState === 'standby');
@@ -724,6 +729,12 @@ document.addEventListener('DOMContentLoaded', () => {
     wnpSocket.onopen = () => {
       sendHostCommand({ cmd: 'hello', role: 'display' });
       sendHostCommand({ cmd: 'get_config' });
+      if (appState === 'standby' && initialStandbySyncTimer === null) {
+        initialStandbySyncTimer = setTimeout(() => {
+          initialStandbySyncTimer = null;
+          if (appState === 'standby') sendHostCommand({ cmd: 'set_standby_os', standby: true });
+        }, 700);
+      }
     };
 
     wnpSocket.onmessage = (event) => {
