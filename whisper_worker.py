@@ -258,6 +258,84 @@ def load_whisper_model(model_size: str, device_pref: str = "auto"):
     raise RuntimeError(f"Failed to load WhisperModel({model_size}): {last_err}")
 
 
+def _get_native_samplerate(mic, fallback: int = 48000) -> int:
+    ac = None
+    pp_mix = None
+    mf = None
+    try:
+        import soundcard.mediafoundation as mf
+        ac = mic._audio_client()
+        pp_mix = mf._ffi.new("WAVEFORMATEXTENSIBLE**")
+        hr = ac[0][0].lpVtbl.GetMixFormat(ac[0], pp_mix)
+        mf._com.check_error(hr)
+        sr = int(pp_mix[0][0].Format.nSamplesPerSec)
+        if 8000 <= sr <= 384000:
+            return sr
+    except Exception:
+        logging.debug("Failed to query native WASAPI MixFormat samplerate", exc_info=True)
+    finally:
+        if mf is not None:
+            try:
+                if pp_mix is not None and pp_mix[0] != mf._ffi.NULL:
+                    mf._ole32.CoTaskMemFree(pp_mix[0])
+            except Exception:
+                pass
+            try:
+                if ac is not None:
+                    mf._com.release(ac)
+            except Exception:
+                pass
+    return fallback
+
+
+def _drain_loopback_packets(rec, nch: int, mf_module, max_packets: int = 16):
+    avail = rec._capture_available_frames()
+    if avail <= 0:
+        return None
+    chunks = []
+    ch_stride = max(1, int(nch))
+    ch_map = getattr(rec, "channelmap", None)
+    use_ch_map = bool(ch_map and len(ch_map) > 0 and max(ch_map) < ch_stride and list(ch_map) != list(range(ch_stride)))
+    packets = 0
+    while avail > 0 and packets < max_packets:
+        packets += 1
+        data_ptr, nframes, flags = rec._capture_buffer()
+        try:
+            if nframes > 0:
+                if (flags & 0x2) or data_ptr == mf_module._ffi.NULL:
+                    chunks.append(np.zeros(int(nframes), dtype=np.float32))
+                else:
+                    buf = mf_module._ffi.buffer(data_ptr, int(nframes) * 4 * ch_stride)
+                    arr = np.frombuffer(buf, dtype=np.float32).reshape(-1, ch_stride)
+                    if use_ch_map:
+                        arr = arr[:, ch_map]
+                    mono = arr.mean(axis=1) if arr.shape[1] > 1 else arr[:, 0]
+                    chunks.append(np.array(mono, dtype=np.float32, copy=True))
+        finally:
+            if nframes > 0:
+                rec._capture_release(nframes)
+        avail = rec._capture_available_frames()
+    if not chunks:
+        return None
+    return chunks[0] if len(chunks) == 1 else np.concatenate(chunks)
+
+
+def _resample_to_16k(mono: np.ndarray, sr: int) -> np.ndarray:
+    arr = np.asarray(mono, dtype=np.float32)
+    if len(arr) == 0 or sr == 16000:
+        return arr
+    if sr > 16000 and sr % 16000 == 0:
+        factor = sr // 16000
+        usable = (len(arr) // factor) * factor
+        if usable <= 0:
+            return np.zeros(0, dtype=np.float32)
+        return arr[:usable].reshape(-1, factor).mean(axis=1).astype(np.float32, copy=False)
+    out_len = max(1, int(round(len(arr) * 16000.0 / float(sr))))
+    xp = np.arange(len(arr), dtype=np.float32)
+    x_new = np.linspace(0.0, float(len(arr) - 1), num=out_len, dtype=np.float32)
+    return np.interp(x_new, xp, arr).astype(np.float32, copy=False)
+
+
 class WhisperSidecar:
     def __init__(self, ws_url: str, mode: str, model_size: str, device_pref: str):
         self.ws_url = ws_url
@@ -292,6 +370,23 @@ class WhisperSidecar:
     def audio_capture_loop(self):
         import soundcard as sc
         warnings.filterwarnings("ignore", category=sc.SoundcardRuntimeWarning)
+        try:
+            import soundcard.mediafoundation as mf
+        except Exception:
+            mf = None
+
+        def _enqueue(chunk_16k: np.ndarray):
+            if len(chunk_16k) == 0:
+                return
+            if self.audio_queue.full():
+                try:
+                    self.audio_queue.get_nowait()
+                except queue.Empty:
+                    pass
+            try:
+                self.audio_queue.put_nowait(chunk_16k.copy())
+            except queue.Full:
+                pass
 
         while self.running:
             try:
@@ -309,42 +404,53 @@ class WhisperSidecar:
                     time.sleep(0.5)
                     continue
 
-                sr = 16000
-                block = 1600
-                need_downsample = False
-                try:
-                    rec_cm = mic.recorder(samplerate=16000, blocksize=1600)
-                    rec_cm.__enter__()
-                except Exception:
-                    sr = 48000
-                    block = 4800
-                    need_downsample = True
-                    rec_cm = mic.recorder(samplerate=48000, blocksize=4800)
-                    rec_cm.__enter__()
+                sr = _get_native_samplerate(mic, fallback=48000)
+                buf_frames = max(4800, int(round(sr * 0.12)))
+                chunk_frames = max(1600, int(round(sr * 0.10)))
 
-                try:
-                    while self.running:
-                        data = rec_cm.record(numframes=block)
-                        if data is None or len(data) == 0:
-                            continue
-                        mono = data.mean(axis=1) if data.ndim > 1 else data
-                        mono = mono.astype(np.float32, copy=False)
-                        if need_downsample:
-                            usable = (len(mono) // 3) * 3
-                            if usable <= 0:
+                with mic.recorder(samplerate=sr, blocksize=buf_frames) as rec:
+                    use_paced = bool(
+                        mf is not None
+                        and hasattr(rec, "_capture_available_frames")
+                        and hasattr(rec, "_capture_buffer")
+                        and hasattr(rec, "_capture_release")
+                    )
+                    logging.info(f"Whisper WASAPI loopback bound: device={mic.name!r} sr={sr}Hz buf={buf_frames} paced={use_paced}")
+                    if use_paced:
+                        nch = max(1, len(set(rec.channelmap)))
+                        pending = np.zeros(0, dtype=np.float32)
+                        silent_since = None
+                        last_zero_push = 0.0
+                        while self.running:
+                            mono = _drain_loopback_packets(rec, nch, mf)
+                            now = time.perf_counter()
+                            if mono is not None and len(mono) > 0:
+                                silent_since = None
+                                pending = mono if len(pending) == 0 else np.concatenate([pending, mono])
+                                while len(pending) >= chunk_frames:
+                                    part = pending[:chunk_frames]
+                                    pending = pending[chunk_frames:]
+                                    _enqueue(_resample_to_16k(part, sr))
+                                time.sleep(0.025)
+                            else:
+                                if silent_since is None:
+                                    silent_since = now
+                                    last_zero_push = now
+                                if len(pending) >= max(160, sr // 100) and (now - silent_since) >= 0.08:
+                                    _enqueue(_resample_to_16k(pending, sr))
+                                    pending = np.zeros(0, dtype=np.float32)
+                                    last_zero_push = now
+                                elif (now - last_zero_push) >= 0.10:
+                                    _enqueue(np.zeros(1600, dtype=np.float32))
+                                    last_zero_push = now
+                                time.sleep(0.080 if (now - silent_since) >= 1.0 else 0.025)
+                    else:
+                        while self.running:
+                            data = rec.record(numframes=chunk_frames)
+                            if data is None or len(data) == 0:
                                 continue
-                            mono = mono[:usable].reshape(-1, 3).mean(axis=1)
-                        if self.audio_queue.full():
-                            try:
-                                self.audio_queue.get_nowait()
-                            except queue.Empty:
-                                pass
-                        self.audio_queue.put_nowait(mono.copy())
-                finally:
-                    try:
-                        rec_cm.__exit__(None, None, None)
-                    except Exception:
-                        pass
+                            mono = data.mean(axis=1) if data.ndim > 1 else data
+                            _enqueue(_resample_to_16k(mono.astype(np.float32, copy=False), sr))
             except Exception as exc:
                 logging.warning(f"Whisper audio capture retry: {exc}")
                 time.sleep(0.5)

@@ -4,6 +4,7 @@ import json
 import os
 import sys
 import time
+import types
 import numpy as np
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -11,6 +12,44 @@ if ROOT not in sys.path:
     sys.path.insert(0, ROOT)
 
 import whisper_worker as ww
+
+# 0. _resample_to_16k & _drain_loopback_packets
+sig_48 = np.ones(4800, dtype=np.float32) * 0.25
+assert len(ww._resample_to_16k(sig_48, 48000)) == 1600
+assert np.allclose(ww._resample_to_16k(sig_48, 48000), 0.25, atol=1e-6)
+sig_44 = np.ones(4410, dtype=np.float32) * 0.5
+out_44 = ww._resample_to_16k(sig_44, 44100)
+assert len(out_44) == 1600 and np.allclose(out_44, 0.5, atol=1e-5)
+sig_16 = np.arange(10, dtype=np.float32)
+assert np.array_equal(ww._resample_to_16k(sig_16, 16000), sig_16)
+
+class _FakeFFI:
+    NULL = object()
+    def buffer(self, ptr, nbytes):
+        return memoryview(ptr)[:nbytes]
+
+class _FakeRecorder:
+    def __init__(self, packets):
+        self.packets = list(packets)
+        self.channelmap = [0, 1]
+        self.released = []
+    def _capture_available_frames(self):
+        return self.packets[0][1] if self.packets else 0
+    def _capture_buffer(self):
+        return self.packets.pop(0)
+    def _capture_release(self, nframes):
+        self.released.append(nframes)
+
+fake_mf = types.SimpleNamespace(_ffi=_FakeFFI())
+assert ww._drain_loopback_packets(_FakeRecorder([]), 2, fake_mf) is None
+pcm = np.array([[0.2, 0.4], [0.6, 0.8]], dtype=np.float32)
+r_norm = _FakeRecorder([(pcm.tobytes(), 2, 0)])
+assert np.allclose(ww._drain_loopback_packets(r_norm, 2, fake_mf), [0.3, 0.7], atol=1e-6)
+assert r_norm.released == [2]
+r_sil = _FakeRecorder([(pcm.tobytes(), 2, 0x2)])
+assert np.allclose(ww._drain_loopback_packets(r_sil, 2, fake_mf), [0.0, 0.0], atol=1e-6)
+assert r_sil.released == [2]
+print("PASS _resample_to_16k & _drain_loopback_packets checks")
 
 # 1. filter_whisper_segments 幻覺過濾 / 信心門檻 / 符號清洗
 segs = [

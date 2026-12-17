@@ -1225,6 +1225,18 @@ def _bins(lo_hz, hi_hz):
     return max(1, int(round(lo_hz / _BIN_HZ))), int(round(hi_hz / _BIN_HZ)) + 1
 
 
+def _make_band_bins(sr, fft_n=_FFT_N):
+    bin_hz = float(sr) / float(fft_n)
+    max_bin = (fft_n // 2) + 1
+
+    def _band(lo_hz, hi_hz):
+        lo = max(1, min(max_bin - 1, int(round(lo_hz / bin_hz))))
+        hi = max(lo + 1, min(max_bin, int(round(hi_hz / bin_hz)) + 1))
+        return lo, hi
+
+    return _band(30, 150), _band(250, 2000), _band(2000, 8000)
+
+
 _BASS_BINS = _bins(30, 150)
 _MID_BINS = _bins(250, 2000)
 _HIGH_BINS = _bins(2000, 8000)
@@ -1239,20 +1251,83 @@ def _db_norm(amp, range_db):
     return 0.0 if v < 0.0 else (1.0 if v > 1.0 else float(v))
 
 
-def analyze_block(ring):
+def analyze_block(ring, band_bins=None):
     """ring: 長度 _FFT_N 的 float32 滑動視窗。回傳 (bass, energy, mid, high)，皆 0~1。"""
     rms = float(np.sqrt(np.mean(ring[-_HOP:] ** 2)))
     if rms < 1e-5:
         return 0.0, 0.0, 0.0, 0.0
+    bass_bins, mid_bins, high_bins = band_bins or (_BASS_BINS, _MID_BINS, _HIGH_BINS)
     mag = np.abs(np.fft.rfft(ring * _HANN)) / _AMP_NORM
     p = mag * mag
-    bass_amp = float(np.sqrt(p[_BASS_BINS[0]:_BASS_BINS[1]].sum()))
-    mid_amp = float(np.sqrt(p[_MID_BINS[0]:_MID_BINS[1]].sum()))
-    high_amp = float(np.sqrt(p[_HIGH_BINS[0]:_HIGH_BINS[1]].sum()))
+    bass_amp = float(np.sqrt(p[bass_bins[0]:bass_bins[1]].sum()))
+    mid_amp = float(np.sqrt(p[mid_bins[0]:mid_bins[1]].sum()))
+    high_amp = float(np.sqrt(p[high_bins[0]:high_bins[1]].sum()))
     return (_db_norm(bass_amp, BAND_RANGE_DB),
             _db_norm(rms, ENERGY_RANGE_DB),
             _db_norm(mid_amp, BAND_RANGE_DB),
             _db_norm(high_amp, BAND_RANGE_DB))
+
+
+def _get_native_samplerate(mic, fallback=_SR):
+    ac = None
+    pp_mix = None
+    mf = None
+    try:
+        import soundcard.mediafoundation as mf
+        ac = mic._audio_client()
+        pp_mix = mf._ffi.new("WAVEFORMATEXTENSIBLE**")
+        hr = ac[0][0].lpVtbl.GetMixFormat(ac[0], pp_mix)
+        mf._com.check_error(hr)
+        sr = int(pp_mix[0][0].Format.nSamplesPerSec)
+        if 8000 <= sr <= 384000:
+            return sr
+    except Exception:
+        logging.debug("Failed to query native WASAPI MixFormat samplerate", exc_info=True)
+    finally:
+        if mf is not None:
+            try:
+                if pp_mix is not None and pp_mix[0] != mf._ffi.NULL:
+                    mf._ole32.CoTaskMemFree(pp_mix[0])
+            except Exception:
+                pass
+            try:
+                if ac is not None:
+                    mf._com.release(ac)
+            except Exception:
+                pass
+    return fallback
+
+
+def _drain_loopback_packets(rec, nch, mf_module, max_packets=16):
+    avail = rec._capture_available_frames()
+    if avail <= 0:
+        return None
+    chunks = []
+    ch_stride = max(1, int(nch))
+    ch_map = getattr(rec, "channelmap", None)
+    use_ch_map = bool(ch_map and len(ch_map) > 0 and max(ch_map) < ch_stride and list(ch_map) != list(range(ch_stride)))
+    packets = 0
+    while avail > 0 and packets < max_packets:
+        packets += 1
+        data_ptr, nframes, flags = rec._capture_buffer()
+        try:
+            if nframes > 0:
+                if (flags & 0x2) or data_ptr == mf_module._ffi.NULL:
+                    chunks.append(np.zeros(int(nframes), dtype=np.float32))
+                else:
+                    buf = mf_module._ffi.buffer(data_ptr, int(nframes) * 4 * ch_stride)
+                    arr = np.frombuffer(buf, dtype=np.float32).reshape(-1, ch_stride)
+                    if use_ch_map:
+                        arr = arr[:, ch_map]
+                    mono = arr.mean(axis=1) if arr.shape[1] > 1 else arr[:, 0]
+                    chunks.append(np.array(mono, dtype=np.float32, copy=True))
+        finally:
+            if nframes > 0:
+                rec._capture_release(nframes)
+        avail = rec._capture_available_frames()
+    if not chunks:
+        return None
+    return chunks[0] if len(chunks) == 1 else np.concatenate(chunks)
 
 
 def audio_capture_worker(window):
@@ -1262,6 +1337,32 @@ def audio_capture_worker(window):
     except Exception:
         logging.exception("soundcard import failed in worker")
         return
+
+    try:
+        import soundcard.mediafoundation as mf
+    except Exception:
+        mf = None
+
+    def _push_levels(now, last_push, bass, energy, mid, high, silent_since, ws_standby_silenced):
+        is_active = (energy > 0.0 or bass > 0.0)
+        if not is_active and _standby_os_hidden and silent_since is not None and (now - silent_since) >= 1.5:
+            if not ws_standby_silenced:
+                if display_sockets and _ws_loop is not None:
+                    push_audio_ws(0.0, 0.0, 0.0, 0.0)
+                return now, True
+            return last_push, True
+        min_gap = 0.014 if is_active else 0.10
+        if display_sockets and _ws_loop is not None:
+            if now - last_push >= min_gap:
+                last_push = now
+                push_audio_ws(bass, energy, mid, high)
+        elif now - last_push >= max(0.033, min_gap):
+            last_push = now
+            try:
+                window.evaluate_js(f"if (window.updateAudioLevels) window.updateAudioLevels({bass:.3f}, {energy:.3f}, {mid:.3f}, {high:.3f});")
+            except Exception:
+                pass
+        return last_push, False
 
     while audio_state["running"]:
         try:
@@ -1279,41 +1380,97 @@ def audio_capture_worker(window):
                 time.sleep(1.0)
                 continue
 
+            sr = _get_native_samplerate(mic, fallback=_SR)
+            band_bins = _make_band_bins(sr, _FFT_N)
+            buf_frames = max(_FFT_N, int(round(sr * 0.045)))
+
             last_push = 0.0
+            silent_since = None
+            ring_is_zero = True
+            ws_standby_silenced = False
             ring = np.zeros(_FFT_N, dtype=np.float32)
-            with mic.recorder(samplerate=_SR, blocksize=_HOP) as rec:
-                while audio_state["running"]:
-                    data = rec.record(numframes=_HOP)
-                    if data is None or len(data) == 0:
-                        continue
 
-                    mono = data.mean(axis=1) if data.ndim > 1 else data
-                    n = min(len(mono), _HOP)
-                    ring[:-n] = ring[n:]
-                    ring[-n:] = mono[-n:]
+            with mic.recorder(samplerate=sr, blocksize=buf_frames) as rec:
+                use_paced = bool(
+                    mf is not None
+                    and hasattr(rec, "_capture_available_frames")
+                    and hasattr(rec, "_capture_buffer")
+                    and hasattr(rec, "_capture_release")
+                )
+                logging.info(f"WASAPI loopback bound: device={mic.name!r} sr={sr}Hz buf={buf_frames} paced={use_paced}")
+                if use_paced:
+                    nch = max(1, len(set(rec.channelmap)))
+                    while audio_state["running"]:
+                        mono = _drain_loopback_packets(rec, nch, mf)
+                        now = time.perf_counter()
+                        if mono is not None and len(mono) > 0:
+                            if len(mono) >= _FFT_N:
+                                ring[:] = mono[-_FFT_N:]
+                            else:
+                                n = len(mono)
+                                ring[:-n] = ring[n:]
+                                ring[-n:] = mono
+                            ring_is_zero = False
+                            bass, energy, mid, high = analyze_block(ring, band_bins)
+                            if energy > 0.0 or bass > 0.0:
+                                silent_since = None
+                                ws_standby_silenced = False
+                            elif silent_since is None:
+                                silent_since = now
+                        else:
+                            if silent_since is None:
+                                silent_since = now
+                            if (now - silent_since) >= 0.04:
+                                if not ring_is_zero:
+                                    ring.fill(0.0)
+                                    ring_is_zero = True
+                                bass = energy = mid = high = 0.0
+                            else:
+                                bass = audio_state["bass"]
+                                energy = audio_state["energy"]
+                                mid = audio_state["mid"]
+                                high = audio_state["high"]
 
-                    bass, energy, mid, high = analyze_block(ring)
+                        audio_state["bass"] = bass
+                        audio_state["energy"] = energy
+                        audio_state["mid"] = mid
+                        audio_state["high"] = high
 
-                    audio_state["bass"] = bass
-                    audio_state["energy"] = energy
-                    audio_state["mid"] = mid
-                    audio_state["high"] = high
+                        last_push, ws_standby_silenced = _push_levels(
+                            now, last_push, bass, energy, mid, high, silent_since, ws_standby_silenced
+                        )
 
-                    now = time.perf_counter()
-                    # 靜音時降頻到 10Hz (前端靜音偵測只需要 350ms 內收到幾筆 0)
-                    min_gap = 0.1 if (energy == 0.0 and bass == 0.0) else 0.008
-                    if display_sockets and _ws_loop is not None:
-                        # 主路徑：WebSocket，約每個音訊區塊 (11.6ms) 推一次
-                        if now - last_push >= min_gap:
-                            last_push = now
-                            push_audio_ws(bass, energy, mid, high)
-                    elif now - last_push >= 0.033:
-                        # 備援：頁面尚未連上 WebSocket 時用 evaluate_js
-                        last_push = now
-                        try:
-                            window.evaluate_js(f"if (window.updateAudioLevels) window.updateAudioLevels({bass:.3f}, {energy:.3f}, {mid:.3f}, {high:.3f});")
-                        except Exception:
-                            pass
+                        if silent_since is not None and (now - silent_since) >= 1.5:
+                            time.sleep(0.080 if _standby_os_hidden else 0.040)
+                        else:
+                            time.sleep(0.015)
+                else:
+                    while audio_state["running"]:
+                        data = rec.record(numframes=_HOP)
+                        if data is None or len(data) == 0:
+                            continue
+
+                        mono = data.mean(axis=1) if data.ndim > 1 else data
+                        n = min(len(mono), _HOP)
+                        ring[:-n] = ring[n:]
+                        ring[-n:] = mono[-n:]
+
+                        bass, energy, mid, high = analyze_block(ring, band_bins)
+
+                        audio_state["bass"] = bass
+                        audio_state["energy"] = energy
+                        audio_state["mid"] = mid
+                        audio_state["high"] = high
+
+                        now = time.perf_counter()
+                        if energy > 0.0 or bass > 0.0:
+                            silent_since = None
+                            ws_standby_silenced = False
+                        elif silent_since is None:
+                            silent_since = now
+                        last_push, ws_standby_silenced = _push_levels(
+                            now, last_push, bass, energy, mid, high, silent_since, ws_standby_silenced
+                        )
         except RuntimeError as e:
             if "0x88890004" in str(e):
                 logging.warning("Audio output device invalidated (0x88890004), rebinding WASAPI loopback in 1s")
@@ -1371,6 +1528,7 @@ def media_worker(window):
                 )
                 now = time.monotonic()
                 observed = []
+                current_session_meta = None
                 for idx, session in enumerate(sessions):
                     try:
                         source_id = str(getattr(session, "source_app_user_model_id", "") or "unknown")
@@ -1383,6 +1541,8 @@ def media_worker(window):
                         title = re.sub(r'[\u200b-\u200f\ufeff]', '', (info.title or '')).strip() if info else ''
                         artist = re.sub(r'[\u200b-\u200f\ufeff]', '', (info.artist or '')).strip() if info else ''
                         album = re.sub(r'[\u200b-\u200f\ufeff]', '', (info.album_title or '')).strip() if info else ''
+                        if is_current_session and current_session_meta is None:
+                            current_session_meta = (title, artist, album)
 
                         # Use title in the key when present so different tabs/tracks in the same browser
                         # (e.g. YouTube vs YouTube Music) never collide or overwrite each other's state.
@@ -1440,7 +1600,9 @@ def media_worker(window):
                     # Keep paused metadata from the OS current session, but never let a paused
                     # session outrank a session that is actively playing.
                     paused = current_session
-                    if paused:
+                    if current_session_meta is not None:
+                        title, artist, album = current_session_meta
+                    elif paused:
                         try:
                             info = await paused.try_get_media_properties_async()
                             title = re.sub(r'[\u200b-\u200f\ufeff]', '', (info.title or '')).strip() if info else ''
@@ -1462,7 +1624,7 @@ def media_worker(window):
                     last_pos = 0.0
             except Exception:
                 logging.debug("media_worker poll error", exc_info=True)
-            await asyncio.sleep(0.2)
+            await asyncio.sleep(0.25 if active_playing else 0.75)
 
     try:
         asyncio.run(run_media())
@@ -2334,8 +2496,27 @@ def live_translation_worker(cfg):
     last_err_log_at = 0.0
     last_tray_check_at = 0.0
     last_nav_recover_at = 0.0
+    last_idle_proc_scan = 0.0
     measured_hwnd = 0
     pending_lyrics_pause = False
+
+    def check_idle_translator(cur_mode, paused_flag):
+        nonlocal last_idle_proc_scan
+        h_known = int(_translator_main_hwnd or 0)
+        if h_known and user32.IsWindow(h_known):
+            sync_tray_and_fold(True, h_known, cur_mode, paused_flag)
+            return True, 2.0
+        if not _translator_keep_alive and not _translator_tray_state.get("visible"):
+            now_m = time.monotonic()
+            if (now_m - last_idle_proc_scan) >= 10.0:
+                last_idle_proc_scan = now_m
+                t_pids, found_hwnd, found_exe = _inspect_running_translator_processes()
+                sync_tray_and_fold(bool(t_pids), found_hwnd or _translator_main_hwnd, cur_mode, paused_flag, found_exe)
+                return bool(t_pids), 5.0
+            return False, 5.0
+        t_pids, found_hwnd, found_exe = _inspect_running_translator_processes()
+        sync_tray_and_fold(bool(t_pids), found_hwnd or _translator_main_hwnd, cur_mode, paused_flag, found_exe)
+        return bool(t_pids), 1.0
 
     def sync_tray_and_fold(has_translator, main_hwnd, cur_mode, paused_flag, exe_path=""):
         global _translator_main_hwnd, _translator_hidden_in_bg, _translator_keep_alive
@@ -2691,9 +2872,8 @@ def live_translation_worker(cfg):
             last_sent_text = ""
             pending_lyrics_pause = False
             _stop_auto_launched_translator()
-            t_pids, found_hwnd, found_exe = _inspect_running_translator_processes()
-            sync_tray_and_fold(bool(t_pids), found_hwnd or _translator_main_hwnd, mode, True, found_exe)
-            _translation_wake.wait(timeout=1.0)
+            _, wait_sec = check_idle_translator(mode, True)
+            _translation_wake.wait(timeout=wait_sec)
             _translation_wake.clear()
             continue
 
@@ -2712,18 +2892,16 @@ def live_translation_worker(cfg):
                         pending_lyrics_pause = False
                 except Exception:
                     pass
-            t_pids, found_hwnd, found_exe = _inspect_running_translator_processes()
-            if not t_pids and _translator_keep_alive and bool(cfg.get("auto_launch_translator", True)):
+            has_tr, wait_sec = check_idle_translator("lyrics", True)
+            if not has_tr and _translator_keep_alive and bool(cfg.get("auto_launch_translator", True)):
                 if _ensure_livecaptions_translator_running(cfg, bypass_cooldown=True):
                     pending_lyrics_pause = True
-                    sync_tray_and_fold(True, _translator_main_hwnd, "lyrics", True, found_exe)
+                    sync_tray_and_fold(True, _translator_main_hwnd, "lyrics", True, "")
                 else:
-                    sync_tray_and_fold(False, 0, "lyrics", True, found_exe)
-            else:
-                sync_tray_and_fold(bool(t_pids), found_hwnd or _translator_main_hwnd, "lyrics", True, found_exe)
+                    sync_tray_and_fold(False, 0, "lyrics", True, "")
             if _translation_state.get("connected") or _translation_state.get("source"):
                 publish_status(False, "")
-            _translation_wake.wait(timeout=1.0)
+            _translation_wake.wait(timeout=wait_sec)
             _translation_wake.clear()
             continue
 
