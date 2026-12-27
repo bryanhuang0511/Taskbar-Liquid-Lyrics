@@ -122,7 +122,7 @@ UI_URL = "file:///" + local_html.replace("\\", "/")
 settings_html = os.path.join(UI_DIR, "settings.html")
 SETTINGS_URL = "file:///" + settings_html.replace("\\", "/")
 
-APP_VERSION = "1.2.2"
+APP_VERSION = "1.2.3"
 APP_NAME = "TaskbarLiquidLyrics"
 APP_DISPLAY_NAME = "工作列液態玻璃歌詞器"
 
